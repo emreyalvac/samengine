@@ -400,12 +400,12 @@ pub fn execute_search(
         }
     };
 
-    let mut max_score: Option<f32> = None;
+    let mut scores_buf = Vec::with_capacity(collected_hits.len());
     let mut hits_out = Vec::with_capacity(collected_hits.len());
 
     for (doc_addr, score_opt, sort_vals) in collected_hits {
         if let Some(sc) = score_opt {
-            max_score = Some(max_score.map_or(sc, |m| m.max(sc)));
+            scores_buf.push(sc);
         }
 
         let retrieved: TantivyDocument = searcher.doc(doc_addr)?;
@@ -419,8 +419,7 @@ pub fn execute_search(
             .get_first(runtime.handles.source_field)
             .and_then(|v| v.as_str())
             .ok_or_else(|| EngineError::Internal(format!("missing _source for doc [{id}]")))?;
-        let parsed_source: Value =
-            serde_json::from_str(raw_source).map_err(|e| EngineError::Internal(e.to_string()))?;
+        let parsed_source: Value = crate::simd::parse_json_str(raw_source)?;
 
         let fields_out = build_docvalue_fields(&parsed_source, &req.docvalue_fields);
         let source_opt = req.source_filter.apply(parsed_source);
@@ -455,6 +454,8 @@ pub fn execute_search(
             sort: sort_vals,
         });
     }
+
+    let max_score = crate::simd::max_f32(&scores_buf);
 
     Ok(SearchResponse {
         took: start.elapsed().as_millis() as u64,
@@ -621,6 +622,7 @@ pub fn empty_search_response(req: &ParsedSearchRequest) -> EngineResult<SearchRe
             "index has no mapping yet (no documents indexed); only match_all is valid on an unmapped empty index".to_string(),
         ));
     }
+
     Ok(SearchResponse {
         took: 0,
         timed_out: false,

@@ -1,39 +1,31 @@
-use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Instant;
 
-use axum::{
-    body::Bytes,
-    extract::{Path, Query, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
+use http::StatusCode;
 use serde_json::{json, Map, Value};
 use tantivy::collector::Count;
 
+use crate::api::http::{ApiRequest, ApiResponse};
 use crate::dsl::query::build_tantivy_query;
-use crate::dsl::{execute_multi_search, parse_search_request, empty_search_response};
+use crate::dsl::{empty_search_response, execute_multi_search, parse_search_request};
 use crate::engine::{Engine, ManagedIndex};
 use crate::error::{EngineError, EngineResult};
 use crate::models::{AcknowledgedResponse, ShardsInfo};
+use crate::simd;
 
-fn parse_json_or_empty(bytes: &Bytes) -> EngineResult<Value> {
-    if bytes.is_empty() || bytes.iter().all(|b| b.is_ascii_whitespace()) {
+fn parse_json_or_empty(bytes: &[u8]) -> EngineResult<Value> {
+    if bytes.is_empty() || simd::is_all_ascii_whitespace(bytes) {
         return Ok(json!({}));
     }
-    serde_json::from_slice(bytes)
-        .map_err(|e| EngineError::QueryParsing(format!("invalid JSON body: {e}")))
+    simd::parse_json_value(bytes)
 }
 
 // --- Cluster & Node Info ---
 
-/// `GET /_nodes` and `GET /_nodes/*rest`
-pub async fn get_nodes(State(engine): State<Arc<Engine>>) -> Json<Value> {
-    let node_id = engine.node_id.clone();
+pub fn get_nodes(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let engine = req.engine;
     let mut nodes_map = Map::new();
     nodes_map.insert(
-        node_id,
+        engine.node_id.clone(),
         json!({
             "name": engine.config.node_name,
             "transport_address": "127.0.0.1:9300",
@@ -56,24 +48,24 @@ pub async fn get_nodes(State(engine): State<Arc<Engine>>) -> Json<Value> {
         }),
     );
 
-    Json(json!({
+    Ok(req.json_ok(&json!({
         "_nodes": { "total": 1, "successful": 1, "failed": 0 },
         "cluster_name": engine.config.cluster_name,
         "nodes": Value::Object(nodes_map)
-    }))
+    })))
 }
 
-/// `GET /_cluster/health` and `GET /_cluster/health/:index`
-pub async fn cluster_health(
-    State(engine): State<Arc<Engine>>,
-    index: Option<Path<String>>,
-) -> EngineResult<Json<Value>> {
-    let shard_count = match index {
-        Some(Path(pat)) => engine.resolve_index_names(&pat).map(|v| v.len()).unwrap_or(0),
-        None => engine.list_all_indices().len(),
+pub fn cluster_health(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let shard_count = match req.param("index") {
+        Some(pat) => req
+            .engine
+            .resolve_index_names(pat)
+            .map(|v| v.len())
+            .unwrap_or(0),
+        None => req.engine.list_all_indices().len(),
     };
-    Ok(Json(json!({
-        "cluster_name": engine.config.cluster_name,
+    Ok(req.json_ok(&json!({
+        "cluster_name": req.engine.config.cluster_name,
         "status": "green",
         "timed_out": false,
         "number_of_nodes": 1,
@@ -91,22 +83,17 @@ pub async fn cluster_health(
     })))
 }
 
-/// `GET /_cluster/settings`
-pub async fn get_cluster_settings(State(engine): State<Arc<Engine>>) -> Json<Value> {
-    Json(engine.get_cluster_settings())
+pub fn get_cluster_settings(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    Ok(req.json_ok(&req.engine.get_cluster_settings()))
 }
 
-/// `PUT /_cluster/settings`
-pub async fn put_cluster_settings(
-    State(engine): State<Arc<Engine>>,
-    body: Bytes,
-) -> EngineResult<Json<Value>> {
-    let v = parse_json_or_empty(&body)?;
-    Ok(Json(engine.update_cluster_settings(&v)))
+pub fn put_cluster_settings(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let v = parse_json_or_empty(req.body)?;
+    Ok(req.json_ok(&req.engine.update_cluster_settings(&v)))
 }
 
-/// `GET /_cluster/state` and `GET /_cluster/state/*rest`
-pub async fn cluster_state(State(engine): State<Arc<Engine>>) -> Json<Value> {
+pub fn cluster_state(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let engine = req.engine;
     let mut indices_meta = Map::new();
     for idx in engine.list_all_indices() {
         let mapping_json = idx
@@ -125,7 +112,7 @@ pub async fn cluster_state(State(engine): State<Arc<Engine>>) -> Json<Value> {
             }),
         );
     }
-    Json(json!({
+    Ok(req.json_ok(&json!({
         "cluster_name": engine.config.cluster_name,
         "cluster_uuid": engine.cluster_uuid,
         "version": 1,
@@ -135,18 +122,18 @@ pub async fn cluster_state(State(engine): State<Arc<Engine>>) -> Json<Value> {
             "cluster_uuid": engine.cluster_uuid,
             "indices": Value::Object(indices_meta)
         }
-    }))
+    })))
 }
 
-/// `GET /_cluster/stats`
-pub async fn cluster_stats(State(engine): State<Arc<Engine>>) -> Json<Value> {
+pub fn cluster_stats(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let engine = req.engine;
     let indices = engine.list_all_indices();
     let total_docs: u64 = indices
         .iter()
         .filter_map(|i| i.runtime_if_ready().ok().flatten())
         .map(|rt| rt.num_docs())
         .sum();
-    Json(json!({
+    Ok(req.json_ok(&json!({
         "_nodes": { "total": 1, "successful": 1, "failed": 0 },
         "cluster_name": engine.config.cluster_name,
         "cluster_uuid": engine.cluster_uuid,
@@ -160,7 +147,7 @@ pub async fn cluster_stats(State(engine): State<Arc<Engine>>) -> Json<Value> {
             "count": { "total": 1, "data": 1, "master": 1 },
             "versions": ["7.10.2"]
         }
-    }))
+    })))
 }
 
 // --- Index Metadata, HEAD, Settings, Mapping, Cat ---
@@ -184,44 +171,36 @@ fn index_metadata_object(engine: &Engine, idx: &ManagedIndex) -> Value {
     })
 }
 
-/// `HEAD /:index`
-pub async fn head_index(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-) -> StatusCode {
-    if index.contains('*') || index.contains(',') {
-        match engine.resolve_index_names(&index) {
-            Ok(v) if !v.is_empty() => StatusCode::OK,
-            _ => StatusCode::NOT_FOUND,
-        }
-    } else if engine.index_or_alias_exists(&index) {
+pub fn head_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let exists = if index.contains('*') || index.contains(',') {
+        req.engine
+            .resolve_index_names(index)
+            .is_ok_and(|v| !v.is_empty())
+    } else {
+        req.engine.index_or_alias_exists(index)
+    };
+    Ok(ApiResponse::empty(if exists {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
-    }
+    }))
 }
 
-/// `GET /:index` (supports concrete names, aliases, wildcards, `_all`)
-pub async fn get_index_info(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-) -> EngineResult<Json<Value>> {
-    let matched = engine.resolve_indices(&index)?;
+pub fn get_index_info(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let matched = req.engine.resolve_indices(index)?;
     let mut out = Map::new();
     for idx in matched {
-        out.insert(idx.name.clone(), index_metadata_object(&engine, &idx));
+        out.insert(idx.name.clone(), index_metadata_object(req.engine, &idx));
     }
-    Ok(Json(Value::Object(out)))
+    Ok(req.json_ok(&Value::Object(out)))
 }
 
-/// `GET /_mapping` and `GET /:index/_mapping`
-pub async fn get_mapping(
-    State(engine): State<Arc<Engine>>,
-    index: Option<Path<String>>,
-) -> EngineResult<Json<Value>> {
-    let matched = match index {
-        Some(Path(pat)) => engine.resolve_indices(&pat)?,
-        None => engine.list_all_indices(),
+pub fn get_mapping(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let matched = match req.param("index") {
+        Some(pat) => req.engine.resolve_indices(pat)?,
+        None => req.engine.list_all_indices(),
     };
     let mut out = Map::new();
     for idx in matched {
@@ -231,61 +210,44 @@ pub async fn get_mapping(
             .unwrap_or_else(|| json!({}));
         out.insert(idx.name.clone(), json!({ "mappings": mappings }));
     }
-    Ok(Json(Value::Object(out)))
+    Ok(req.json_ok(&Value::Object(out)))
 }
 
-/// `PUT /:index/_mapping` (acknowledges mapping metadata update)
-pub async fn put_mapping(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-) -> EngineResult<Json<AcknowledgedResponse>> {
-    let _ = engine.resolve_indices(&index)?;
-    Ok(Json(AcknowledgedResponse { acknowledged: true }))
+pub fn put_mapping(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let _ = req.engine.resolve_indices(index)?;
+    Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
-/// `GET /_settings` and `GET /:index/_settings`
-pub async fn get_settings(
-    State(engine): State<Arc<Engine>>,
-    index: Option<Path<String>>,
-) -> EngineResult<Json<Value>> {
-    let matched = match index {
-        Some(Path(pat)) => engine.resolve_indices(&pat)?,
-        None => engine.list_all_indices(),
+pub fn get_settings(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let matched = match req.param("index") {
+        Some(pat) => req.engine.resolve_indices(pat)?,
+        None => req.engine.list_all_indices(),
     };
     let mut out = Map::new();
     for idx in matched {
         out.insert(idx.name.clone(), json!({ "settings": idx.settings_json() }));
     }
-    Ok(Json(Value::Object(out)))
+    Ok(req.json_ok(&Value::Object(out)))
 }
 
-/// `PUT /:index/_settings`
-pub async fn put_settings(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-    body: Bytes,
-) -> EngineResult<Json<AcknowledgedResponse>> {
-    let patch = parse_json_or_empty(&body)?;
-    let matched = engine.resolve_indices(&index)?;
+pub fn put_settings(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let patch = parse_json_or_empty(req.body)?;
+    let matched = req.engine.resolve_indices(index)?;
     for idx in matched {
         idx.update_settings(&patch);
     }
-    Ok(Json(AcknowledgedResponse { acknowledged: true }))
+    Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
-/// `GET /_cat/indices` and `GET /_cat/indices/:pattern`
-pub async fn cat_indices(
-    State(engine): State<Arc<Engine>>,
-    index: Option<Path<String>>,
-    Query(params): Query<HashMap<String, String>>,
-) -> EngineResult<Response> {
-    let matched = match index {
-        Some(Path(pat)) => engine.resolve_indices(&pat).unwrap_or_default(),
-        None => engine.list_all_indices(),
+pub fn cat_indices(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let matched = match req.param("index") {
+        Some(pat) => req.engine.resolve_indices(pat).unwrap_or_default(),
+        None => req.engine.list_all_indices(),
     };
 
-    let format = params.get("format").map(|s| s.as_str()).unwrap_or("text");
-    if format == "json" {
+    if req.query_param("format").as_deref() == Some("json") {
         let rows: Vec<Value> = matched
             .iter()
             .map(|idx| {
@@ -309,7 +271,7 @@ pub async fn cat_indices(
                 })
             })
             .collect();
-        return Ok(Json(Value::Array(rows)).into_response());
+        return Ok(req.json_ok(&Value::Array(rows)));
     }
 
     let mut lines = Vec::new();
@@ -325,19 +287,13 @@ pub async fn cat_indices(
             idx.name, idx.uuid, docs
         ));
     }
-    Ok((StatusCode::OK, lines.join("\n") + "\n").into_response())
+    Ok(ApiResponse::text(StatusCode::OK, lines.join("\n") + "\n"))
 }
 
-/// `GET /_cat/templates` and `GET /_cat/templates/:pattern`
-pub async fn cat_templates(
-    State(engine): State<Arc<Engine>>,
-    name: Option<Path<String>>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    let pat = name.as_ref().map(|p| p.0.as_str());
-    let templates = engine.get_template(pat);
-    let format = params.get("format").map(|s| s.as_str()).unwrap_or("text");
-    if format == "json" {
+pub fn cat_templates(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let pat = req.param("name");
+    let templates = req.engine.get_template(pat);
+    if req.query_param("format").as_deref() == Some("json") {
         let rows: Vec<Value> = templates
             .into_iter()
             .map(|(tname, body)| {
@@ -358,29 +314,23 @@ pub async fn cat_templates(
                 })
             })
             .collect();
-        return Json(Value::Array(rows)).into_response();
+        return Ok(req.json_ok(&Value::Array(rows)));
     }
     let lines: Vec<String> = templates.keys().map(|k| format!("{k} [] 0")).collect();
-    (StatusCode::OK, lines.join("\n")).into_response()
+    Ok(ApiResponse::text(StatusCode::OK, lines.join("\n")))
 }
 
-/// `GET /_cat/aliases` and `GET /_cat/aliases/:pattern`
-pub async fn cat_aliases(
-    State(engine): State<Arc<Engine>>,
-    alias: Option<Path<String>>,
-    Query(params): Query<HashMap<String, String>>,
-) -> EngineResult<Response> {
-    let ap = alias.as_ref().map(|p| p.0.as_str());
-    let map = engine.get_aliases_matching(None, ap)?;
-    let format = params.get("format").map(|s| s.as_str()).unwrap_or("text");
-    if format == "json" {
+pub fn cat_aliases(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let ap = req.param("alias");
+    let map = req.engine.get_aliases_matching(None, ap)?;
+    if req.query_param("format").as_deref() == Some("json") {
         let mut rows = Vec::new();
         for (idx, aliases) in map {
             for a in aliases {
                 rows.push(json!({ "alias": a, "index": idx }));
             }
         }
-        return Ok(Json(Value::Array(rows)).into_response());
+        return Ok(req.json_ok(&Value::Array(rows)));
     }
     let mut lines = Vec::new();
     for (idx, aliases) in map {
@@ -388,45 +338,40 @@ pub async fn cat_aliases(
             lines.push(format!("{a} {idx} - - -"));
         }
     }
-    Ok((StatusCode::OK, lines.join("\n")).into_response())
+    Ok(ApiResponse::text(StatusCode::OK, lines.join("\n")))
 }
 
-/// `GET /_cat/health`
-pub async fn cat_health(
-    State(engine): State<Arc<Engine>>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    let shards = engine.list_all_indices().len();
-    if params.get("format").map(|s| s.as_str()) == Some("json") {
-        return Json(json!([{
-            "cluster": engine.config.cluster_name,
+pub fn cat_health(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let shards = req.engine.list_all_indices().len();
+    if req.query_param("format").as_deref() == Some("json") {
+        return Ok(req.json_ok(&json!([{
+            "cluster": req.engine.config.cluster_name,
             "status": "green",
             "node.total": "1",
             "node.data": "1",
             "shards": shards.to_string(),
             "pri": shards.to_string()
-        }]))
-        .into_response();
+        }])));
     }
-    (
+    Ok(ApiResponse::text(
         StatusCode::OK,
-        format!("0 {} green 1 1 {} {} 0 0 0 0 - 100.0%\n", engine.config.cluster_name, shards, shards),
-    )
-        .into_response()
+        format!(
+            "0 {} green 1 1 {} {} 0 0 0 0 - 100.0%\n",
+            req.engine.config.cluster_name, shards, shards
+        ),
+    ))
 }
 
 // --- Aliases ---
 
-/// `POST /_aliases`
-pub async fn update_aliases(
-    State(engine): State<Arc<Engine>>,
-    body: Bytes,
-) -> EngineResult<Json<AcknowledgedResponse>> {
-    let v = parse_json_or_empty(&body)?;
+pub fn update_aliases(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let v = parse_json_or_empty(req.body)?;
     let actions = v
         .get("actions")
         .and_then(|a| a.as_array())
-        .ok_or_else(|| EngineError::QueryParsing("[_aliases] requires [actions] array".to_string()))?;
+        .ok_or_else(|| {
+            EngineError::QueryParsing("[_aliases] requires [actions] array".to_string())
+        })?;
 
     for action in actions {
         let obj = action
@@ -436,13 +381,15 @@ pub async fn update_aliases(
             let alias = add
                 .get("alias")
                 .and_then(|x| x.as_str())
-                .ok_or_else(|| EngineError::QueryParsing("alias [add] requires [alias]".to_string()))?;
+                .ok_or_else(|| {
+                    EngineError::QueryParsing("alias [add] requires [alias]".to_string())
+                })?;
             if let Some(index) = add.get("index").and_then(|x| x.as_str()) {
-                engine.add_alias(index, alias)?;
+                req.engine.add_alias(index, alias)?;
             } else if let Some(indices) = add.get("indices").and_then(|x| x.as_array()) {
                 for iv in indices {
                     if let Some(idx_s) = iv.as_str() {
-                        engine.add_alias(idx_s, alias)?;
+                        req.engine.add_alias(idx_s, alias)?;
                     }
                 }
             }
@@ -450,36 +397,35 @@ pub async fn update_aliases(
             let alias = rem
                 .get("alias")
                 .and_then(|x| x.as_str())
-                .ok_or_else(|| EngineError::QueryParsing("alias [remove] requires [alias]".to_string()))?;
+                .ok_or_else(|| {
+                    EngineError::QueryParsing("alias [remove] requires [alias]".to_string())
+                })?;
             let index = rem.get("index").and_then(|x| x.as_str()).unwrap_or("*");
-            engine.remove_alias(index, alias)?;
+            req.engine.remove_alias(index, alias)?;
         } else if let Some(rem_idx) = obj.get("remove_index").and_then(|x| x.as_object()) {
             if let Some(index) = rem_idx.get("index").and_then(|x| x.as_str()) {
-                let _ = engine.delete_index(index);
+                let _ = req.engine.delete_index(index);
             }
         }
     }
 
-    Ok(Json(AcknowledgedResponse { acknowledged: true }))
+    Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
-/// `GET /_alias`, `GET /_alias/:alias`, `GET /:index/_alias`, `GET /:index/_alias/:alias`
-pub async fn get_aliases(
-    State(engine): State<Arc<Engine>>,
-    index: Option<&str>,
-    alias: Option<&str>,
-) -> EngineResult<Response> {
-    let map = engine.get_aliases_matching(index, alias)?;
-    if alias.is_some() && map.is_empty() {
-        let alias_name = alias.unwrap_or("");
-        return Ok((
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "error": format!("alias [{alias_name}] missing"),
-                "status": 404
-            })),
-        )
-            .into_response());
+pub fn get_aliases(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index");
+    let alias = req.param("alias");
+    let map = req.engine.get_aliases_matching(index, alias)?;
+    if let Some(alias_name) = alias {
+        if map.is_empty() {
+            return Ok(req.json_status(
+                StatusCode::NOT_FOUND,
+                &json!({
+                    "error": format!("alias [{alias_name}] missing"),
+                    "status": 404
+                }),
+            ));
+        }
     }
 
     let mut out = Map::new();
@@ -490,158 +436,115 @@ pub async fn get_aliases(
         }
         out.insert(idx_name, json!({ "aliases": Value::Object(a_obj) }));
     }
-    Ok(Json(Value::Object(out)).into_response())
+    Ok(req.json_ok(&Value::Object(out)))
 }
 
-pub async fn get_all_aliases(State(engine): State<Arc<Engine>>) -> EngineResult<Response> {
-    get_aliases(State(engine), None, None).await
+pub fn put_index_alias(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let alias = req.param("alias").unwrap_or_default();
+    req.engine.add_alias(index, alias)?;
+    Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
-pub async fn get_alias_by_name(
-    State(engine): State<Arc<Engine>>,
-    Path(alias): Path<String>,
-) -> EngineResult<Response> {
-    get_aliases(State(engine), None, Some(&alias)).await
+pub fn delete_index_alias(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let alias = req.param("alias").unwrap_or_default();
+    req.engine.remove_alias(index, alias)?;
+    Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
-pub async fn get_index_aliases(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-) -> EngineResult<Response> {
-    get_aliases(State(engine), Some(&index), None).await
-}
-
-pub async fn get_index_alias_by_name(
-    State(engine): State<Arc<Engine>>,
-    Path((index, alias)): Path<(String, String)>,
-) -> EngineResult<Response> {
-    get_aliases(State(engine), Some(&index), Some(&alias)).await
-}
-
-pub async fn put_index_alias(
-    State(engine): State<Arc<Engine>>,
-    Path((index, alias)): Path<(String, String)>,
-) -> EngineResult<Json<AcknowledgedResponse>> {
-    engine.add_alias(&index, &alias)?;
-    Ok(Json(AcknowledgedResponse { acknowledged: true }))
-}
-
-pub async fn delete_index_alias(
-    State(engine): State<Arc<Engine>>,
-    Path((index, alias)): Path<(String, String)>,
-) -> EngineResult<Json<AcknowledgedResponse>> {
-    engine.remove_alias(&index, &alias)?;
-    Ok(Json(AcknowledgedResponse { acknowledged: true }))
-}
-
-pub async fn head_alias(
-    State(engine): State<Arc<Engine>>,
-    Path(alias): Path<String>,
-) -> StatusCode {
-    match engine.get_aliases_matching(None, Some(&alias)) {
-        Ok(m) if !m.is_empty() => StatusCode::OK,
-        _ => StatusCode::NOT_FOUND,
-    }
+pub fn head_alias(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let alias = req.param("alias").unwrap_or_default();
+    let exists = req
+        .engine
+        .get_aliases_matching(None, Some(alias))
+        .is_ok_and(|m| !m.is_empty());
+    Ok(ApiResponse::empty(if exists {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }))
 }
 
 // --- Templates ---
 
-pub async fn put_template(
-    State(engine): State<Arc<Engine>>,
-    Path(name): Path<String>,
-    body: Bytes,
-) -> EngineResult<Json<AcknowledgedResponse>> {
-    let v = parse_json_or_empty(&body)?;
-    engine.put_template(&name, v);
-    Ok(Json(AcknowledgedResponse { acknowledged: true }))
+pub fn put_template(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let name = req.param("name").unwrap_or_default();
+    let v = parse_json_or_empty(req.body)?;
+    req.engine.put_template(name, v);
+    Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
-pub async fn get_templates(
-    State(engine): State<Arc<Engine>>,
-    name: Option<Path<String>>,
-) -> Response {
-    let pat = name.as_ref().map(|p| p.0.as_str());
-    let map = engine.get_template(pat);
-    if pat.is_some() && !pat.unwrap().contains('*') && map.is_empty() {
-        return (StatusCode::NOT_FOUND, Json(json!({}))).into_response();
+pub fn get_templates(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let pat = req.param("name");
+    let map = req.engine.get_template(pat);
+    if let Some(p) = pat {
+        if !p.contains('*') && map.is_empty() {
+            return Ok(req.json_status(StatusCode::NOT_FOUND, &json!({})));
+        }
     }
     let out: Map<String, Value> = map.into_iter().collect();
-    Json(Value::Object(out)).into_response()
+    Ok(req.json_ok(&Value::Object(out)))
 }
 
-pub async fn head_template(
-    State(engine): State<Arc<Engine>>,
-    Path(name): Path<String>,
-) -> StatusCode {
-    if engine.get_template(Some(&name)).is_empty() {
-        StatusCode::NOT_FOUND
-    } else {
+pub fn head_template(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let name = req.param("name").unwrap_or_default();
+    let exists = !req.engine.get_template(Some(name)).is_empty();
+    Ok(ApiResponse::empty(if exists {
         StatusCode::OK
-    }
+    } else {
+        StatusCode::NOT_FOUND
+    }))
 }
 
-pub async fn delete_template(
-    State(engine): State<Arc<Engine>>,
-    Path(name): Path<String>,
-) -> Response {
-    if engine.delete_template(&name) {
-        Json(AcknowledgedResponse { acknowledged: true }).into_response()
+pub fn delete_template(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let name = req.param("name").unwrap_or_default();
+    if req.engine.delete_template(name) {
+        Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
     } else {
-        (
+        Ok(req.json_status(
             StatusCode::NOT_FOUND,
-            Json(json!({
+            &json!({
                 "error": { "type": "index_template_missing_exception", "reason": format!("index_template [{name}] missing") },
                 "status": 404
-            })),
-        )
-            .into_response()
+            }),
+        ))
     }
 }
 
-pub async fn put_index_template(
-    State(engine): State<Arc<Engine>>,
-    Path(name): Path<String>,
-    body: Bytes,
-) -> EngineResult<Json<AcknowledgedResponse>> {
-    let v = parse_json_or_empty(&body)?;
-    engine.put_index_template(&name, v);
-    Ok(Json(AcknowledgedResponse { acknowledged: true }))
+pub fn put_index_template(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let name = req.param("name").unwrap_or_default();
+    let v = parse_json_or_empty(req.body)?;
+    req.engine.put_index_template(name, v);
+    Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
-pub async fn get_index_templates(
-    State(engine): State<Arc<Engine>>,
-    name: Option<Path<String>>,
-) -> Response {
-    let pat = name.as_ref().map(|p| p.0.as_str());
-    let list = engine.get_index_templates(pat);
-    if pat.is_some() && !pat.unwrap().contains('*') && list.is_empty() {
-        return (StatusCode::NOT_FOUND, Json(json!({ "index_templates": [] }))).into_response();
+pub fn get_index_templates(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let pat = req.param("name");
+    let list = req.engine.get_index_templates(pat);
+    if let Some(p) = pat {
+        if !p.contains('*') && list.is_empty() {
+            return Ok(req.json_status(StatusCode::NOT_FOUND, &json!({ "index_templates": [] })));
+        }
     }
-    Json(json!({ "index_templates": list })).into_response()
+    Ok(req.json_ok(&json!({ "index_templates": list })))
 }
 
-pub async fn delete_index_template(
-    State(engine): State<Arc<Engine>>,
-    Path(name): Path<String>,
-) -> Json<AcknowledgedResponse> {
-    engine.delete_index_template(&name);
-    Json(AcknowledgedResponse { acknowledged: true })
+pub fn delete_index_template(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let name = req.param("name").unwrap_or_default();
+    req.engine.delete_index_template(name);
+    Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
-// --- Field Caps (Kibana Index Patterns & Discover) ---
+// --- Field Caps ---
 
-/// `GET/POST /_field_caps` and `GET/POST /:index/_field_caps`
-pub async fn field_caps(
-    State(engine): State<Arc<Engine>>,
-    index: Option<Path<String>>,
-    Query(params): Query<HashMap<String, String>>,
-) -> EngineResult<Json<Value>> {
-    let matched = match index {
-        Some(Path(pat)) => engine.resolve_indices(&pat).unwrap_or_default(),
-        None => engine.list_all_indices(),
+pub fn field_caps(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let matched = match req.param("index") {
+        Some(pat) => req.engine.resolve_indices(pat).unwrap_or_default(),
+        None => req.engine.list_all_indices(),
     };
 
-    let field_filter = params.get("fields").map(|s| s.as_str()).unwrap_or("*");
+    let field_filter = req.query_param("fields").unwrap_or_else(|| "*".to_string());
     let field_patterns: Vec<&str> = field_filter
         .split(',')
         .map(|s| s.trim())
@@ -666,7 +569,7 @@ pub async fn field_caps(
         });
     }
 
-    Ok(Json(json!({
+    Ok(req.json_ok(&json!({
         "indices": Value::Array(index_names),
         "fields": Value::Object(fields_map)
     })))
@@ -674,17 +577,12 @@ pub async fn field_caps(
 
 // --- Multi-Get (`_mget`) ---
 
-/// `GET/POST /_mget` and `GET/POST /:index/_mget`
-pub async fn mget_handler(
-    State(engine): State<Arc<Engine>>,
-    default_index: Option<Path<String>>,
-    body: Bytes,
-) -> EngineResult<Json<Value>> {
-    let req = parse_json_or_empty(&body)?;
-    let default_idx = default_index.map(|p| p.0);
+pub fn mget_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let body_val = parse_json_or_empty(req.body)?;
+    let default_idx = req.param("index").map(|s| s.to_string());
 
     let mut requests: Vec<(String, String)> = Vec::new();
-    if let Some(docs) = req.get("docs").and_then(|v| v.as_array()) {
+    if let Some(docs) = body_val.get("docs").and_then(|v| v.as_array()) {
         for item in docs {
             let idx = item
                 .get("_index")
@@ -701,7 +599,7 @@ pub async fn mget_handler(
                 .to_string();
             requests.push((idx, id));
         }
-    } else if let Some(ids) = req.get("ids").and_then(|v| v.as_array()) {
+    } else if let Some(ids) = body_val.get("ids").and_then(|v| v.as_array()) {
         let idx = default_idx.ok_or_else(|| {
             EngineError::IllegalArgument("mget with [ids] requires target index in URL".to_string())
         })?;
@@ -714,7 +612,7 @@ pub async fn mget_handler(
 
     let mut out_docs = Vec::with_capacity(requests.len());
     for (idx_name, id) in requests {
-        match engine.get_index(&idx_name) {
+        match req.engine.get_index(&idx_name) {
             Ok(managed) => {
                 let concrete = managed.name.clone();
                 let found = match managed.runtime_if_ready()? {
@@ -749,34 +647,17 @@ pub async fn mget_handler(
         }
     }
 
-    Ok(Json(json!({ "docs": Value::Array(out_docs) })))
+    Ok(req.json_ok(&json!({ "docs": Value::Array(out_docs) })))
 }
 
-// --- Multi-Search (`_msearch`) ---
+// --- Multi-Search (`_msearch`, SIMD NDJSON + simd-json) ---
 
-/// `POST /_msearch` and `POST /:index/_msearch`
-pub async fn msearch_handler(
-    State(engine): State<Arc<Engine>>,
-    default_index: Option<Path<String>>,
-    Query(params): Query<HashMap<String, String>>,
-    body: Bytes,
-) -> EngineResult<Json<Value>> {
+pub fn msearch_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let start = Instant::now();
-    let total_as_int = params
-        .get("rest_total_hits_as_int")
-        .map(|s| s.as_str())
-        == Some("true");
-    let raw = std::str::from_utf8(&body)
-        .map_err(|e| EngineError::QueryParsing(format!("msearch body must be UTF-8: {e}")))?;
-
-    let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
-    let lines: Vec<&str> = trimmed
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-
-    let default_idx = default_index.map(|p| p.0);
-    let mut responses = Vec::new();
+    let total_as_int = req.query_param("rest_total_hits_as_int").as_deref() == Some("true");
+    let lines = simd::split_ndjson_lines(req.body);
+    let default_idx = req.param("index").map(|s| s.to_string());
+    let mut responses = Vec::with_capacity(lines.len() / 2 + 1);
     let mut i = 0;
 
     while i + 1 < lines.len() {
@@ -784,23 +665,20 @@ pub async fn msearch_handler(
         let body_line = lines[i + 1];
         i += 2;
 
-        if header_line.trim().is_empty() && body_line.trim().is_empty() {
+        if simd::is_all_ascii_whitespace(header_line) && simd::is_all_ascii_whitespace(body_line)
+        {
             continue;
         }
 
-        let header: Value = if header_line.trim().is_empty() {
+        let header: Value = if simd::is_all_ascii_whitespace(header_line) {
             json!({})
         } else {
-            serde_json::from_str(header_line).map_err(|e| {
-                EngineError::QueryParsing(format!("invalid msearch header JSON: {e}"))
-            })?
+            simd::parse_json_value(header_line)?
         };
-        let search_body: Value = if body_line.trim().is_empty() {
+        let search_body: Value = if simd::is_all_ascii_whitespace(body_line) {
             json!({})
         } else {
-            serde_json::from_str(body_line).map_err(|e| {
-                EngineError::QueryParsing(format!("invalid msearch body JSON: {e}"))
-            })?
+            simd::parse_json_value(body_line)?
         };
 
         let target_pattern = match header.get("index") {
@@ -813,7 +691,8 @@ pub async fn msearch_handler(
             _ => default_idx.clone().unwrap_or_else(|| "*".to_string()),
         };
 
-        let item_resp = match execute_pattern_search(&engine, &target_pattern, Some(&search_body)) {
+        let item_resp = match execute_pattern_search(req.engine, &target_pattern, Some(&search_body))
+        {
             Ok(sr) => {
                 let mut v = serde_json::to_value(sr)
                     .map_err(|e| EngineError::Internal(e.to_string()))?;
@@ -833,7 +712,7 @@ pub async fn msearch_handler(
         responses.push(item_resp);
     }
 
-    Ok(Json(json!({
+    Ok(req.json_ok(&json!({
         "took": start.elapsed().as_millis() as u64,
         "responses": Value::Array(responses)
     })))
@@ -890,21 +769,16 @@ pub fn execute_pattern_search(
 
 // --- Count (`_count`) ---
 
-/// `GET/POST /_count` and `GET/POST /:index/_count`
-pub async fn count_handler(
-    State(engine): State<Arc<Engine>>,
-    index: Option<Path<String>>,
-    body: Bytes,
-) -> EngineResult<Json<Value>> {
-    let body_val = if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
+pub fn count_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let body_val = if req.body.is_empty() || simd::is_all_ascii_whitespace(req.body) {
         None
     } else {
-        Some(parse_json_or_empty(&body)?)
+        Some(parse_json_or_empty(req.body)?)
     };
     let parsed = parse_search_request(body_val.as_ref())?;
-    let matched = match index {
-        Some(Path(pat)) => engine.resolve_indices(&pat)?,
-        None => engine.list_all_indices(),
+    let matched = match req.param("index") {
+        Some(pat) => req.engine.resolve_indices(pat)?,
+        None => req.engine.list_all_indices(),
     };
 
     let mut total: usize = 0;
@@ -918,7 +792,7 @@ pub async fn count_handler(
         }
     }
 
-    Ok(Json(json!({
+    Ok(req.json_ok(&json!({
         "count": total,
         "_shards": {
             "total": shards.max(1),
@@ -931,17 +805,13 @@ pub async fn count_handler(
 
 // --- Delete By Query & Reindex ---
 
-/// `POST /:index/_delete_by_query`
-pub async fn delete_by_query(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-    body: Bytes,
-) -> EngineResult<Json<Value>> {
+pub fn delete_by_query(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let start = Instant::now();
-    let body_val = parse_json_or_empty(&body)?;
+    let index = req.param("index").unwrap_or_default();
+    let body_val = parse_json_or_empty(req.body)?;
     let mut parsed = parse_search_request(Some(&body_val))?;
     parsed.size = 10_000;
-    let matched = engine.resolve_indices(&index)?;
+    let matched = req.engine.resolve_indices(index)?;
 
     let mut deleted_total: u64 = 0;
     for idx in matched {
@@ -960,7 +830,7 @@ pub async fn delete_by_query(
         }
     }
 
-    Ok(Json(json!({
+    Ok(req.json_ok(&json!({
         "took": start.elapsed().as_millis() as u64,
         "timed_out": false,
         "total": deleted_total,
@@ -972,13 +842,9 @@ pub async fn delete_by_query(
     })))
 }
 
-/// `POST /_reindex`
-pub async fn reindex_handler(
-    State(engine): State<Arc<Engine>>,
-    body: Bytes,
-) -> EngineResult<Json<Value>> {
+pub fn reindex_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let start = Instant::now();
-    let v = parse_json_or_empty(&body)?;
+    let v = parse_json_or_empty(req.body)?;
     let src_index = v
         .pointer("/source/index")
         .and_then(|x| x.as_str())
@@ -988,15 +854,13 @@ pub async fn reindex_handler(
         .and_then(|x| x.as_str())
         .ok_or_else(|| EngineError::QueryParsing("[_reindex] requires dest.index".to_string()))?;
 
-    let mut parsed = parse_search_request(None)?;
-    parsed.size = 10_000;
-    let sr = execute_pattern_search(&engine, src_index, None)?;
+    let sr = execute_pattern_search(req.engine, src_index, None)?;
     let hits = sr.hits.hits;
     let mut created: u64 = 0;
 
     if !hits.is_empty() {
         let first_doc = hits[0]._source.clone().unwrap_or_else(|| json!({}));
-        let dst_rt = engine.get_or_init_runtime(dst_index, &first_doc)?;
+        let dst_rt = req.engine.get_or_init_runtime(dst_index, &first_doc)?;
         dst_rt.execute_bulk_batch(|ctx| {
             for h in &hits {
                 if let Some(src) = &h._source {
@@ -1008,7 +872,7 @@ pub async fn reindex_handler(
         })?;
     }
 
-    Ok(Json(json!({
+    Ok(req.json_ok(&json!({
         "took": start.elapsed().as_millis() as u64,
         "timed_out": false,
         "total": created,
@@ -1022,28 +886,24 @@ pub async fn reindex_handler(
     })))
 }
 
-/// `POST /_refresh` and `GET /_refresh`
-pub async fn refresh_all(State(engine): State<Arc<Engine>>) -> EngineResult<Json<Value>> {
-    engine.refresh_all()?;
-    Ok(Json(json!({ "_shards": ShardsInfo::single_ok() })))
+pub fn refresh_all(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    req.engine.refresh_all()?;
+    Ok(req.json_ok(&json!({ "_shards": ShardsInfo::single_ok() })))
 }
 
-/// `GET /_search` and `POST /_search` (cluster-wide)
-pub async fn search_all(
-    State(engine): State<Arc<Engine>>,
-    Query(params): Query<HashMap<String, String>>,
-    body: Bytes,
-) -> EngineResult<Json<Value>> {
-    let body_val = if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
+pub fn search_all(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let body_val = if req.body.is_empty() || simd::is_all_ascii_whitespace(req.body) {
         None
     } else {
-        Some(parse_json_or_empty(&body)?)
+        Some(parse_json_or_empty(req.body)?)
     };
-    let resp = execute_pattern_search(&engine, "*", body_val.as_ref())?;
-    let mut json_val =
-        serde_json::to_value(resp).map_err(|e| EngineError::Internal(e.to_string()))?;
-    if params.get("rest_total_hits_as_int").map(|s| s.as_str()) == Some("true") {
+    let resp = execute_pattern_search(req.engine, "*", body_val.as_ref())?;
+    if req.query_param("rest_total_hits_as_int").as_deref() == Some("true") {
+        let mut json_val =
+            serde_json::to_value(resp).map_err(|e| EngineError::Internal(e.to_string()))?;
         convert_total_hits_to_int(&mut json_val);
+        Ok(req.json_ok(&json_val))
+    } else {
+        Ok(req.json_ok(&resp))
     }
-    Ok(Json(json_val))
 }

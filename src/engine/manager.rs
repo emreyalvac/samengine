@@ -72,28 +72,19 @@ impl Engine {
         self.storage.mode_name()
     }
 
-    /// Spawns a lightweight background loop that commits & reloads dirty indices periodically.
-    pub fn spawn_background_refresh(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
-        let interval_dur = self.config.auto_refresh_interval?;
-        let engine = Arc::clone(self);
-        Some(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval_dur);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                let snapshot: Vec<Arc<ManagedIndex>> = match engine.indices.read() {
-                    Ok(map) => map.values().cloned().collect(),
-                    Err(_) => continue,
-                };
-                for idx in snapshot {
-                    if let Ok(Some(rt)) = idx.runtime_if_ready() {
-                        if let Err(err) = rt.refresh_if_dirty() {
-                            warn!(index = %idx.name, %err, "background auto-refresh failed");
-                        }
-                    }
+    /// Commits and reloads all dirty indices. Called periodically by the `monoio` timer loop.
+    pub fn refresh_dirty_indices(&self) {
+        let snapshot: Vec<Arc<ManagedIndex>> = match self.indices.read() {
+            Ok(map) => map.values().cloned().collect(),
+            Err(_) => return,
+        };
+        for idx in snapshot {
+            if let Ok(Some(rt)) = idx.runtime_if_ready() {
+                if let Err(err) = rt.refresh_if_dirty() {
+                    warn!(index = %idx.name, %err, "background auto-refresh failed");
                 }
             }
-        }))
+        }
     }
 
     pub fn create_index(&self, name: &str, req: CreateIndexRequest) -> EngineResult<()> {
@@ -574,11 +565,9 @@ fn validate_index_name(name: &str) -> EngineResult<()> {
             "index name must not start with '_', '-', or '+'".to_string(),
         ));
     }
-    if name.chars().any(|c| {
-        c.is_uppercase()
-            || c.is_whitespace()
-            || matches!(c, '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|' | ',')
-    }) {
+    if crate::simd::has_invalid_index_name_bytes(name.as_bytes())
+        || name.chars().any(|c| c.is_uppercase() || c.is_whitespace())
+    {
         return Err(EngineError::InvalidIndexName(
             name.to_string(),
             "index name must be lowercase and contain no invalid characters".to_string(),

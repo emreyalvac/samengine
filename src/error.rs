@@ -1,8 +1,4 @@
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
+use http::StatusCode;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -93,14 +89,6 @@ impl EngineError {
             },
             status: status.as_u16(),
         }
-    }
-}
-
-impl IntoResponse for EngineError {
-    fn into_response(self) -> Response {
-        let status = self.status_code();
-        let body = self.to_error_response();
-        (status, Json(body)).into_response()
     }
 }
 

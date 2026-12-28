@@ -2,20 +2,29 @@
 name = "sam_engine"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight in-memory Elasticsearch Query DSL compatible search engine powered by Tantivy"
+description = "In-memory Elasticsearch Query DSL compatible search engine powered by Tantivy, monoio, httparse, and SIMD"
 
 [dependencies]
-axum = "0.7"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+http = "1"
+httparse = "1"
+matchit = "0.7"
+memchr = "2"
+mimalloc = { version = "0.1", default-features = false }
+monoio = { version = "0.2", features = ["sync", "utils"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_urlencoded = "0.7"
+simd-json = "0.14"
+socket2 = { version = "0.5", features = ["all"] }
 tantivy = "0.22"
 thiserror = "1"
-tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
-[dev-dependencies]
-http-body-util = "0.1"
-tower = { version = "0.4", features = ["util"] }
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

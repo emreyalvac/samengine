@@ -1,6 +1,6 @@
 # sam_engine
 
-An in-memory search server written in Rust on top of [Tantivy](https://github.com/quickwit-oss/tantivy) and [Axum](https://github.com/tokio-rs/axum). It compiles to a single binary, requires no JVM, runs in RAM by default (`RamDirectory`), and implements a strict subset of the Elasticsearch 7.10 REST API and Query DSL.
+An in-memory search server written in Rust on top of [Tantivy](https://github.com/quickwit-oss/tantivy) and a custom minimal HTTP/1.1 layer over [monoio](https://github.com/bytedance/monoio) (`io_uring` on Linux, `kqueue` on macOS via `FusionDriver`), [httparse](https://github.com/seanmonstar/httparse) (SIMD zero-copy parser), and [matchit](https://github.com/ibraheemdev/matchit). It compiles to a single binary, requires no JVM, runs in RAM by default (`RamDirectory`), and implements a strict subset of the Elasticsearch 7.10 REST API and Query DSL.
 
 It also implements enough of the Elasticsearch 7.10.2 OSS cluster, alias, and saved-objects surface to connect directly to **Kibana OSS 7.10.2** (Dev Tools, Index Patterns, and Discover).
 
@@ -15,6 +15,7 @@ The HTTP server listens on `127.0.0.1:9200` by default and pretty-prints JSON re
 Environment variables:
 
 - `SAM_BIND_ADDR` — listen address (default `127.0.0.1:9200`)
+- `SAM_WORKERS` — thread-per-core `monoio` worker count with `SO_REUSEPORT` (default: available CPU cores)
 - `SAM_REFRESH_INTERVAL_MS` — background commit/reload interval for dirty indices in milliseconds; `0` disables auto-refresh (default `1000`)
 - `SAM_WRITER_HEAP_BYTES` — per-index Tantivy `IndexWriter` heap budget in bytes, minimum 15 MB (default `15000000`)
 - `SAM_NODE_NAME` — node name reported by `GET /` (default `sam-node-1`)
@@ -135,14 +136,17 @@ Unsupported query types, unknown fields on user indices, or sorting/aggregating 
 
 **Internal fields & fast fields.** Every schema includes `_id` (`STRING | STORED`), `_source` (`STORED` raw JSON to avoid type loss), and `_field_names` (`STRING`, storing all present non-null field paths so `exists` works across all types including `text`). All non-`text` fields are indexed with `FAST`, so sorting (`MultiSortCollector`) and aggregations read directly from columnar storage without touching `_source`.
 
-**Concurrency & commits.** The index registry is behind `Arc<RwLock<HashMap<...>>>`. Search and `GET _doc` paths never acquire the `IndexWriter` mutex: `IndexReader` runs with `ReloadPolicy::Manual` for lock-free MVCC reads, while a small per-index uncommitted map gives `GET _doc/{id}` immediate read-your-writes consistency without committing on every write. `_bulk` acquires the writer once and commits once at the end of the batch; single writes become searchable on `_refresh`, `?refresh=true`, or the background refresh tick.
+**HTTP & SIMD hot paths.** Instead of a generic framework + Tower middleware stack, `sam_engine` runs a thread-per-core `monoio` worker pool (`SO_REUSEPORT` + `TCP_NODELAY`), parses HTTP/1.1 with SIMD-accelerated `httparse` (Keep-Alive, pipelining, `Content-Length`, `Transfer-Encoding: chunked`, `Expect: 100-continue`), dispatches synchronously through a pre-compiled `matchit` radix tree, and uses `mimalloc` as the global allocator. Incoming JSON and NDJSON payloads are parsed with `simd-json` and `memchr`, and `src/simd.rs` provides explicit AArch64 NEON / x86_64 SSE2 routines for ASCII whitespace scanning, index-name validation, ASCII lowercasing, and score/metric reductions.
+
+**Concurrency & commits.** The index registry is behind `Arc<RwLock<HashMap<...>>>`. Search and `GET _doc` paths never acquire the `IndexWriter` mutex: `IndexReader` runs with `ReloadPolicy::Manual` for lock-free MVCC reads, while a small per-index uncommitted map gives `GET _doc/{id}` immediate read-your-writes consistency without committing on every write. `_bulk` acquires the writer once and commits once at the end of the batch; single writes become searchable on `_refresh`, `?refresh=true`, or the background `monoio` timer tick.
 
 ## Layout
 
 ```text
 src/
-├── main.rs            # env config, listener, graceful shutdown
+├── main.rs            # mimalloc allocator, env config, multi-core monoio launcher
 ├── lib.rs
+├── simd.rs            # AArch64 NEON / x86_64 SSE2 + simd-json + memchr utilities
 ├── error.rs           # ES-formatted HTTP error mapping
 ├── models/mod.rs      # request/response DTOs
 ├── mapping/mod.rs     # ES mapping -> Tantivy schema & JSON conversion
@@ -156,9 +160,11 @@ src/
 │   ├── sort.rs        # MultiSortCollector (fast-field + _score top-k)
 │   └── aggs.rs        # aggregation validation & Tantivy collector bridge
 └── api/
-    ├── mod.rs         # Axum router + pretty-JSON & headers middleware
+    ├── mod.rs         # matchit radix-tree router & synchronous dispatch
+    ├── server.rs      # monoio (io_uring/kqueue) + httparse HTTP/1.1 loop
+    ├── http.rs        # zero-framework ApiRequest / ApiResponse & framing
     ├── handlers.rs    # core CRUD, refresh, search endpoints
-    ├── bulk.rs        # NDJSON parser & single-commit bulk execution
+    ├── bulk.rs        # SIMD NDJSON parser & single-commit bulk execution
     └── kibana.rs      # cluster, alias, template, _field_caps, _msearch, _mget
 ```
 

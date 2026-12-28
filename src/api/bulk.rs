@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::engine::{merge_json_objects, Engine};
 use crate::error::{EngineError, EngineResult, ErrorBody};
 use crate::models::{BulkItemResult, BulkResponse};
+use crate::simd;
 
 #[derive(Debug)]
 enum BulkOpKind {
@@ -38,32 +39,28 @@ struct BulkOperation {
     kind: BulkOpKind,
 }
 
-/// Parses Elasticsearch NDJSON (`application/x-ndjson`) bulk request body.
-///
-/// Enforces the Elasticsearch trailing newline rule (`\n`), parses action/payload line pairs for
-/// `index`, `create`, and `update`, and single-line actions for `delete`.
+/// Parses Elasticsearch NDJSON (`application/x-ndjson`) bulk request bytes using SIMD `memchr`
+/// line splitting and `simd-json` parsing.
 pub fn execute_bulk(
     engine: &Arc<Engine>,
     default_index: Option<&str>,
-    raw_body: &str,
+    raw_bytes: &[u8],
 ) -> EngineResult<BulkResponse> {
     let start = Instant::now();
 
-    if raw_body.is_empty() {
+    if raw_bytes.is_empty() {
         return Err(EngineError::IllegalArgument(
             "bulk request body must not be empty".to_string(),
         ));
     }
-    if !raw_body.ends_with('\n') {
+    if !raw_bytes.ends_with(b"\n") {
         return Err(EngineError::IllegalArgument(
             "The bulk request must be terminated by a newline [\\n]".to_string(),
         ));
     }
 
-    let ops = parse_ndjson_operations(default_index, raw_body)?;
+    let ops = parse_ndjson_operations(default_index, raw_bytes)?;
 
-    // Preserve original response ordering while grouping mutations per index so each index
-    // performs a single commit + reload at the end of the bulk request.
     let mut results: Vec<Option<Map<String, Value>>> = (0..ops.len()).map(|_| None).collect();
     let mut per_index: HashMap<String, Vec<(usize, &BulkOperation)>> = HashMap::new();
     for (idx, op) in ops.iter().enumerate() {
@@ -103,7 +100,6 @@ pub fn execute_bulk(
 
         let concrete_name = managed.name.clone();
 
-        // Ensure runtime is initialized if index is in Pending (deferred schema) state.
         let runtime_opt = match managed.runtime_if_ready()? {
             Some(rt) => Some(rt),
             None => {
@@ -281,26 +277,21 @@ pub fn execute_bulk(
 
 fn parse_ndjson_operations(
     default_index: Option<&str>,
-    raw_body: &str,
+    raw_bytes: &[u8],
 ) -> EngineResult<Vec<BulkOperation>> {
-    let trimmed = raw_body.strip_suffix('\n').unwrap_or(raw_body);
-    let lines: Vec<&str> = trimmed
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-
-    let mut ops = Vec::new();
+    let lines = simd::split_ndjson_lines(raw_bytes);
+    let mut ops = Vec::with_capacity(lines.len() / 2 + 1);
     let mut i = 0;
 
     while i < lines.len() {
         let action_line = lines[i];
-        if action_line.trim().is_empty() {
+        if simd::is_all_ascii_whitespace(action_line) {
             return Err(EngineError::IllegalArgument(format!(
                 "unexpected blank line at NDJSON line {}",
                 i + 1
             )));
         }
-        let action_val: Value = serde_json::from_str(action_line).map_err(|e| {
+        let action_val = simd::parse_json_value(action_line).map_err(|e| {
             EngineError::QueryParsing(format!(
                 "failed to parse bulk action JSON at line {}: {e}",
                 i + 1
@@ -354,8 +345,7 @@ fn parse_ndjson_operations(
                         i
                     )));
                 }
-                let doc_line = lines[i];
-                let doc: Value = serde_json::from_str(doc_line).map_err(|e| {
+                let doc = simd::parse_json_value(lines[i]).map_err(|e| {
                     EngineError::QueryParsing(format!(
                         "failed to parse bulk document JSON at line {}: {e}",
                         i + 1
@@ -394,8 +384,7 @@ fn parse_ndjson_operations(
                         i
                     )));
                 }
-                let payload_line = lines[i];
-                let payload: Value = serde_json::from_str(payload_line).map_err(|e| {
+                let payload = simd::parse_json_value(lines[i]).map_err(|e| {
                     EngineError::QueryParsing(format!(
                         "failed to parse bulk update payload at line {}: {e}",
                         i + 1

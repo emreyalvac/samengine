@@ -1,43 +1,44 @@
-use std::sync::Arc;
-
-use axum::{
-    body::Bytes,
-    extract::{Path, Query, State},
-    http::StatusCode,
-    Json,
-};
+use http::StatusCode;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::api::bulk::execute_bulk;
-use crate::api::kibana::execute_pattern_search;
-use crate::engine::{ConcurrencyCheck, Engine};
+use crate::api::http::{ApiRequest, ApiResponse};
+use crate::api::kibana::{convert_total_hits_to_int, execute_pattern_search};
+use crate::engine::ConcurrencyCheck;
 use crate::error::{EngineError, EngineResult};
 use crate::models::{
-    AcknowledgedResponse, BulkResponse, CreateIndexRequest, CreateIndexResponse, DeleteDocResponse,
+    AcknowledgedResponse, CreateIndexRequest, CreateIndexResponse, DeleteDocResponse,
     GetDocResponse, IndexDocResponse, NodeInfoResponse, RefreshResponse, ShardsInfo, VersionInfo,
 };
+use crate::simd;
 
 #[derive(Debug, Deserialize, Default)]
-pub struct WriteQueryParams {
+struct WriteQueryParams {
     #[serde(default)]
-    pub refresh: Option<String>,
+    refresh: Option<String>,
     #[serde(default)]
-    pub op_type: Option<String>,
+    op_type: Option<String>,
     #[serde(default)]
-    pub if_seq_no: Option<u64>,
+    if_seq_no: Option<u64>,
     #[serde(default)]
-    pub if_primary_term: Option<u64>,
+    if_primary_term: Option<u64>,
     #[serde(default)]
-    pub _source: Option<String>,
+    _source: Option<String>,
     #[serde(default)]
-    pub _source_includes: Option<String>,
+    _source_includes: Option<String>,
     #[serde(default)]
-    pub _source_excludes: Option<String>,
+    _source_excludes: Option<String>,
 }
 
 impl WriteQueryParams {
+    fn from_req(req: &ApiRequest<'_>) -> Self {
+        req.query
+            .and_then(|q| serde_urlencoded::from_str(q).ok())
+            .unwrap_or_default()
+    }
+
     fn should_refresh(&self) -> EngineResult<bool> {
         match self.refresh.as_deref() {
             None | Some("false") => Ok(false),
@@ -56,30 +57,28 @@ impl WriteQueryParams {
     }
 }
 
-fn parse_optional_json<T: serde::de::DeserializeOwned + Default>(bytes: &Bytes) -> EngineResult<T> {
-    if bytes.is_empty() || bytes.iter().all(|b| b.is_ascii_whitespace()) {
+fn parse_optional_json<T: serde::de::DeserializeOwned + Default>(bytes: &[u8]) -> EngineResult<T> {
+    if bytes.is_empty() || simd::is_all_ascii_whitespace(bytes) {
         return Ok(T::default());
     }
-    serde_json::from_slice(bytes)
-        .map_err(|e| EngineError::QueryParsing(format!("invalid JSON body: {e}")))
+    simd::parse_json(bytes)
 }
 
-fn parse_required_json_value(bytes: &Bytes) -> EngineResult<Value> {
-    if bytes.is_empty() || bytes.iter().all(|b| b.is_ascii_whitespace()) {
+fn parse_required_json_value(bytes: &[u8]) -> EngineResult<Value> {
+    if bytes.is_empty() || simd::is_all_ascii_whitespace(bytes) {
         return Err(EngineError::QueryParsing(
             "request body must contain a JSON object".to_string(),
         ));
     }
-    serde_json::from_slice(bytes)
-        .map_err(|e| EngineError::QueryParsing(format!("invalid JSON body: {e}")))
+    simd::parse_json_value(bytes)
 }
 
-/// `GET /` — Reports Elasticsearch 7.10.2 OSS wire-compatible version info for Kibana OSS 7.10.2.
-pub async fn root_info(State(engine): State<Arc<Engine>>) -> Json<NodeInfoResponse> {
-    Json(NodeInfoResponse {
-        name: engine.config.node_name.clone(),
-        cluster_name: engine.config.cluster_name.clone(),
-        cluster_uuid: engine.cluster_uuid.clone(),
+/// `GET /` and `HEAD /`
+pub fn root_info(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let resp = NodeInfoResponse {
+        name: req.engine.config.node_name.clone(),
+        cluster_name: req.engine.config.cluster_name.clone(),
+        cluster_uuid: req.engine.cluster_uuid.clone(),
         version: VersionInfo {
             number: "7.10.2".to_string(),
             build_flavor: "oss".to_string(),
@@ -90,22 +89,20 @@ pub async fn root_info(State(engine): State<Arc<Engine>>) -> Json<NodeInfoRespon
             lucene_version: "8.7.0".to_string(),
             minimum_wire_compatibility_version: "6.8.0".to_string(),
             minimum_index_compatibility_version: "6.0.0-beta1".to_string(),
-            storage_mode: engine.storage_mode().to_string(),
-            engine: "sam_engine (tantivy)".to_string(),
+            storage_mode: req.engine.storage_mode().to_string(),
+            engine: "sam_engine (tantivy + monoio + simd)".to_string(),
         },
         tagline: "You Know, for Search".to_string(),
-    })
+    };
+    Ok(req.json_ok(&resp))
 }
 
 /// `PUT /{index}`
-pub async fn create_index(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-    body: Bytes,
-) -> EngineResult<Json<CreateIndexResponse>> {
-    let req: CreateIndexRequest = parse_optional_json(&body)?;
-    engine.create_index(&index, req)?;
-    Ok(Json(CreateIndexResponse {
+pub fn create_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default().to_string();
+    let create_req: CreateIndexRequest = parse_optional_json(req.body)?;
+    req.engine.create_index(&index, create_req)?;
+    Ok(req.json_ok(&CreateIndexResponse {
         acknowledged: true,
         shards_acknowledged: true,
         index,
@@ -113,31 +110,43 @@ pub async fn create_index(
 }
 
 /// `DELETE /{index}`
-pub async fn delete_index(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-) -> EngineResult<Json<AcknowledgedResponse>> {
-    engine.delete_index(&index)?;
-    Ok(Json(AcknowledgedResponse { acknowledged: true }))
+pub fn delete_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    req.engine.delete_index(index)?;
+    Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
 /// `PUT /{index}/_doc/{id}` and `POST /{index}/_doc/{id}`
-pub async fn upsert_doc_with_id(
-    State(engine): State<Arc<Engine>>,
-    Path((index, id)): Path<(String, String)>,
-    Query(params): Query<WriteQueryParams>,
-    body: Bytes,
-) -> EngineResult<(StatusCode, Json<IndexDocResponse>)> {
+pub fn upsert_doc_with_id(req: &ApiRequest<'_>, force_create: bool) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let id = req.param("id").unwrap_or_default().to_string();
+    upsert_doc_inner(req, index, id, force_create)
+}
+
+/// `POST /{index}/_doc` (auto-generates UUID `_id`)
+pub fn create_doc_auto_id(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let id = Uuid::new_v4().to_string();
+    upsert_doc_inner(req, index, id, false)
+}
+
+fn upsert_doc_inner(
+    req: &ApiRequest<'_>,
+    index: &str,
+    id: String,
+    force_create: bool,
+) -> EngineResult<ApiResponse> {
+    let params = WriteQueryParams::from_req(req);
     let refresh = params.should_refresh()?;
-    let source = parse_required_json_value(&body)?;
-    let runtime = engine.get_or_init_runtime(&index, &source)?;
+    let source = parse_required_json_value(req.body)?;
+    let runtime = req.engine.get_or_init_runtime(index, &source)?;
     let concrete_name = runtime.name.clone();
 
-    if params.op_type.as_deref() == Some("create") {
+    if force_create || params.op_type.as_deref() == Some("create") {
         let meta = runtime.create_doc(&id, &source, refresh)?;
-        return Ok((
+        return Ok(req.json_status(
             StatusCode::CREATED,
-            Json(IndexDocResponse {
+            &IndexDocResponse {
                 _index: concrete_name,
                 _type: "_doc".to_string(),
                 _id: id,
@@ -146,7 +155,7 @@ pub async fn upsert_doc_with_id(
                 _shards: ShardsInfo::single_ok(),
                 _seq_no: meta.seq_no,
                 _primary_term: meta.primary_term,
-            }),
+            },
         ));
     }
 
@@ -159,9 +168,9 @@ pub async fn upsert_doc_with_id(
         (StatusCode::CREATED, "created")
     };
 
-    Ok((
+    Ok(req.json_status(
         status,
-        Json(IndexDocResponse {
+        &IndexDocResponse {
             _index: concrete_name,
             _type: "_doc".to_string(),
             _id: id,
@@ -170,30 +179,18 @@ pub async fn upsert_doc_with_id(
             _shards: ShardsInfo::single_ok(),
             _seq_no: meta.seq_no,
             _primary_term: meta.primary_term,
-        }),
+        },
     ))
 }
 
-/// `PUT /{index}/_create/{id}` and `POST /{index}/_create/{id}`
-pub async fn create_doc_with_id(
-    State(engine): State<Arc<Engine>>,
-    Path((index, id)): Path<(String, String)>,
-    Query(mut params): Query<WriteQueryParams>,
-    body: Bytes,
-) -> EngineResult<(StatusCode, Json<IndexDocResponse>)> {
-    params.op_type = Some("create".to_string());
-    upsert_doc_with_id(State(engine), Path((index, id)), Query(params), body).await
-}
-
 /// `POST /{index}/_update/{id}`
-pub async fn update_doc_with_id(
-    State(engine): State<Arc<Engine>>,
-    Path((index, id)): Path<(String, String)>,
-    Query(params): Query<WriteQueryParams>,
-    body: Bytes,
-) -> EngineResult<(StatusCode, Json<Value>)> {
+pub fn update_doc_with_id(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let id = req.param("id").unwrap_or_default().to_string();
+    let params = WriteQueryParams::from_req(req);
     let refresh = params.should_refresh()?;
-    let payload = parse_required_json_value(&body)?;
+
+    let payload = parse_required_json_value(req.body)?;
     let obj = payload.as_object().ok_or_else(|| {
         EngineError::QueryParsing("update body must be a JSON object".to_string())
     })?;
@@ -205,7 +202,7 @@ pub async fn update_doc_with_id(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let runtime = engine.get_or_init_runtime(&index, patch_doc)?;
+    let runtime = req.engine.get_or_init_runtime(index, patch_doc)?;
     let concrete_name = runtime.name.clone();
     let (existed, meta, merged_source) = runtime.partial_update_doc(
         &id,
@@ -221,7 +218,7 @@ pub async fn update_doc_with_id(
         (StatusCode::CREATED, "created")
     };
 
-    let mut resp = serde_json::json!({
+    let mut resp = json!({
         "_index": concrete_name,
         "_type": "_doc",
         "_id": id,
@@ -246,7 +243,7 @@ pub async fn update_doc_with_id(
         if let Some(m) = resp.as_object_mut() {
             m.insert(
                 "get".to_string(),
-                serde_json::json!({
+                json!({
                     "_seq_no": meta.seq_no,
                     "_primary_term": meta.primary_term,
                     "found": true,
@@ -256,26 +253,14 @@ pub async fn update_doc_with_id(
         }
     }
 
-    Ok((status, Json(resp)))
-}
-
-/// `POST /{index}/_doc` (auto-generates UUID `_id`)
-pub async fn create_doc_auto_id(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-    Query(params): Query<WriteQueryParams>,
-    body: Bytes,
-) -> EngineResult<(StatusCode, Json<IndexDocResponse>)> {
-    let id = Uuid::new_v4().to_string();
-    upsert_doc_with_id(State(engine), Path((index, id)), Query(params), body).await
+    Ok(req.json_status(status, &resp))
 }
 
 /// `GET /{index}/_doc/{id}`
-pub async fn get_doc(
-    State(engine): State<Arc<Engine>>,
-    Path((index, id)): Path<(String, String)>,
-) -> EngineResult<(StatusCode, Json<GetDocResponse>)> {
-    let managed = engine.get_index(&index)?;
+pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let id = req.param("id").unwrap_or_default().to_string();
+    let managed = req.engine.get_index(index)?;
     let concrete_name = managed.name.clone();
     let found = match managed.runtime_if_ready()? {
         Some(rt) => rt.get_doc_with_meta(&id)?,
@@ -283,9 +268,9 @@ pub async fn get_doc(
     };
 
     match found {
-        Some((src, meta)) => Ok((
+        Some((src, meta)) => Ok(req.json_status(
             StatusCode::OK,
-            Json(GetDocResponse {
+            &GetDocResponse {
                 _index: concrete_name,
                 _type: "_doc".to_string(),
                 _id: id,
@@ -294,11 +279,11 @@ pub async fn get_doc(
                 _primary_term: Some(meta.primary_term),
                 found: true,
                 _source: Some(src),
-            }),
+            },
         )),
-        None => Ok((
+        None => Ok(req.json_status(
             StatusCode::NOT_FOUND,
-            Json(GetDocResponse {
+            &GetDocResponse {
                 _index: concrete_name,
                 _type: "_doc".to_string(),
                 _id: id,
@@ -307,49 +292,48 @@ pub async fn get_doc(
                 _primary_term: None,
                 found: false,
                 _source: None,
-            }),
+            },
         )),
     }
 }
 
 /// `HEAD /{index}/_doc/{id}`
-pub async fn head_doc(
-    State(engine): State<Arc<Engine>>,
-    Path((index, id)): Path<(String, String)>,
-) -> StatusCode {
-    let Ok(managed) = engine.get_index(&index) else {
-        return StatusCode::NOT_FOUND;
+pub fn head_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let id = req.param("id").unwrap_or_default();
+    let Ok(managed) = req.engine.get_index(index) else {
+        return Ok(ApiResponse::empty(StatusCode::NOT_FOUND));
     };
-    match managed.runtime_if_ready() {
-        Ok(Some(rt)) if rt.doc_exists(&id).unwrap_or(false) => StatusCode::OK,
+    let status = match managed.runtime_if_ready() {
+        Ok(Some(rt)) if rt.doc_exists(id).unwrap_or(false) => StatusCode::OK,
         _ => StatusCode::NOT_FOUND,
-    }
+    };
+    Ok(ApiResponse::empty(status))
 }
 
 /// `GET /{index}/_doc/{id}/_source`
-pub async fn get_doc_source_only(
-    State(engine): State<Arc<Engine>>,
-    Path((index, id)): Path<(String, String)>,
-) -> EngineResult<(StatusCode, Json<Value>)> {
-    let managed = engine.get_index(&index)?;
+pub fn get_doc_source_only(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let id = req.param("id").unwrap_or_default();
+    let managed = req.engine.get_index(index)?;
     let found = match managed.runtime_if_ready()? {
-        Some(rt) => rt.get_doc_source(&id)?,
+        Some(rt) => rt.get_doc_source(id)?,
         None => None,
     };
     match found {
-        Some(src) => Ok((StatusCode::OK, Json(src))),
+        Some(src) => Ok(req.json_ok(&src)),
         None => Err(EngineError::DocumentMissing(format!("[{id}]: document missing"))),
     }
 }
 
 /// `DELETE /{index}/_doc/{id}`
-pub async fn delete_doc(
-    State(engine): State<Arc<Engine>>,
-    Path((index, id)): Path<(String, String)>,
-    Query(params): Query<WriteQueryParams>,
-) -> EngineResult<(StatusCode, Json<DeleteDocResponse>)> {
+pub fn delete_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let id = req.param("id").unwrap_or_default().to_string();
+    let params = WriteQueryParams::from_req(req);
     let refresh = params.should_refresh()?;
-    let managed = engine.get_index(&index)?;
+
+    let managed = req.engine.get_index(index)?;
     let concrete_name = managed.name.clone();
     let (deleted, meta) = match managed.runtime_if_ready()? {
         Some(rt) => rt.delete_doc(&id, refresh)?,
@@ -369,9 +353,9 @@ pub async fn delete_doc(
         (StatusCode::NOT_FOUND, "not_found")
     };
 
-    Ok((
+    Ok(req.json_status(
         status,
-        Json(DeleteDocResponse {
+        &DeleteDocResponse {
             _index: concrete_name,
             _type: "_doc".to_string(),
             _id: id,
@@ -380,65 +364,49 @@ pub async fn delete_doc(
             _shards: ShardsInfo::single_ok(),
             _seq_no: meta.seq_no,
             _primary_term: meta.primary_term,
-        }),
+        },
     ))
 }
 
-/// `POST /{index}/_refresh` (and `GET /{index}/_refresh`)
-pub async fn refresh_index(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-) -> EngineResult<Json<RefreshResponse>> {
-    engine.refresh_index(&index)?;
-    Ok(Json(RefreshResponse {
+/// `POST /{index}/_refresh` and `GET /{index}/_refresh`
+pub fn refresh_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    req.engine.refresh_index(index)?;
+    Ok(req.json_ok(&RefreshResponse {
         _shards: ShardsInfo::single_ok(),
     }))
 }
 
 /// `POST /{index}/_bulk`
-pub async fn bulk_index(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-    body: Bytes,
-) -> EngineResult<Json<BulkResponse>> {
-    let body_str = std::str::from_utf8(&body)
-        .map_err(|e| EngineError::QueryParsing(format!("bulk body must be valid UTF-8: {e}")))?;
-    let resp = execute_bulk(&engine, Some(&index), body_str)?;
-    Ok(Json(resp))
+pub fn bulk_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let resp = execute_bulk(req.engine, Some(index), req.body)?;
+    Ok(req.json_ok(&resp))
 }
 
 /// `POST /_bulk`
-pub async fn bulk_global(
-    State(engine): State<Arc<Engine>>,
-    body: Bytes,
-) -> EngineResult<Json<BulkResponse>> {
-    let body_str = std::str::from_utf8(&body)
-        .map_err(|e| EngineError::QueryParsing(format!("bulk body must be valid UTF-8: {e}")))?;
-    let resp = execute_bulk(&engine, None, body_str)?;
-    Ok(Json(resp))
+pub fn bulk_global(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let resp = execute_bulk(req.engine, None, req.body)?;
+    Ok(req.json_ok(&resp))
 }
 
 /// `POST /{index}/_search` and `GET /{index}/_search`
-pub async fn search_index(
-    State(engine): State<Arc<Engine>>,
-    Path(index): Path<String>,
-    Query(params): Query<std::collections::HashMap<String, String>>,
-    body: Bytes,
-) -> EngineResult<Json<Value>> {
-    let body_val: Option<Value> = if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace())
+pub fn search_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let body_val: Option<Value> = if req.body.is_empty() || simd::is_all_ascii_whitespace(req.body)
     {
         None
     } else {
-        let v: Value = serde_json::from_slice(&body)
-            .map_err(|e| EngineError::QueryParsing(format!("invalid search JSON body: {e}")))?;
-        Some(v)
+        Some(simd::parse_json_value(req.body)?)
     };
 
-    let resp = execute_pattern_search(&engine, &index, body_val.as_ref())?;
-    let mut json_val =
-        serde_json::to_value(resp).map_err(|e| EngineError::Internal(e.to_string()))?;
-    if params.get("rest_total_hits_as_int").map(|s| s.as_str()) == Some("true") {
-        crate::api::kibana::convert_total_hits_to_int(&mut json_val);
+    let resp = execute_pattern_search(req.engine, index, body_val.as_ref())?;
+    if req.query_param("rest_total_hits_as_int").as_deref() == Some("true") {
+        let mut json_val =
+            serde_json::to_value(resp).map_err(|e| EngineError::Internal(e.to_string()))?;
+        convert_total_hits_to_int(&mut json_val);
+        Ok(req.json_ok(&json_val))
+    } else {
+        Ok(req.json_ok(&resp))
     }
-    Ok(Json(json_val))
 }

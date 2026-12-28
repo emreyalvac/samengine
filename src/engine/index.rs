@@ -113,11 +113,7 @@ impl IndexRuntime {
                 .map_err(|_| EngineError::Internal("uncommitted_docs lock poisoned".to_string()))?;
             if let Some(entry) = pending.get(id) {
                 return match entry {
-                    Some(raw) => {
-                        let parsed: Value = serde_json::from_str(raw)
-                            .map_err(|e| EngineError::Internal(e.to_string()))?;
-                        Ok(Some(parsed))
-                    }
+                    Some(raw) => Ok(Some(crate::simd::parse_json_str(raw)?)),
                     None => Ok(None),
                 };
             }
@@ -133,9 +129,7 @@ impl IndexRuntime {
                 .get_first(self.handles.source_field)
                 .and_then(|v| v.as_str())
             {
-                let parsed: Value = serde_json::from_str(raw)
-                    .map_err(|e| EngineError::Internal(e.to_string()))?;
-                return Ok(Some(parsed));
+                return Ok(Some(crate::simd::parse_json_str(raw)?));
             }
         }
         Ok(None)
@@ -488,9 +482,7 @@ impl<'a> BulkWriterContext<'a> {
     pub fn get_current_doc(&self, id: &str) -> EngineResult<Option<Value>> {
         if let Some(entry) = self.staged_docs.get(id) {
             return match entry {
-                Some(raw) => Ok(Some(
-                    serde_json::from_str(raw).map_err(|e| EngineError::Internal(e.to_string()))?,
-                )),
+                Some(raw) => Ok(Some(crate::simd::parse_json_str(raw)?)),
                 None => Ok(None),
             };
         }

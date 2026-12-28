@@ -862,7 +862,7 @@ pub fn build_tantivy_query(
                 (runtime.handles.fields[field], ftype == FieldType::Text)
             };
             let needle = if is_text {
-                value.to_ascii_lowercase()
+                crate::simd::to_ascii_lowercase(value)
             } else {
                 value.clone()
             };
@@ -892,7 +892,7 @@ pub fn build_tantivy_query(
                 (runtime.handles.fields[field], ftype == FieldType::Text)
             };
             let raw = if is_text {
-                value.to_ascii_lowercase()
+                crate::simd::to_ascii_lowercase(value)
             } else {
                 value.clone()
             };
