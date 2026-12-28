@@ -380,13 +380,15 @@ pub fn refresh_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 /// `POST /{index}/_bulk`
 pub fn bulk_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
-    let resp = execute_bulk(req.engine, Some(index), req.body)?;
+    let commit = req.query_param("refresh").as_deref() != Some("false");
+    let resp = execute_bulk(req.engine, Some(index), req.body, commit)?;
     Ok(req.json_ok(&resp))
 }
 
 /// `POST /_bulk`
 pub fn bulk_global(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
-    let resp = execute_bulk(req.engine, None, req.body)?;
+    let commit = req.query_param("refresh").as_deref() != Some("false");
+    let resp = execute_bulk(req.engine, None, req.body, commit)?;
     Ok(req.json_ok(&resp))
 }
 

@@ -211,9 +211,12 @@ enum BodyMode {
 }
 
 /// Handles a single TCP connection with HTTP/1.1 Keep-Alive, SIMD `httparse` header parsing,
-/// `Content-Length`, `Transfer-Encoding: chunked`, and `Expect: 100-continue`.
+/// reusable read/write buffers (zero per-request HTTP framing allocations), `Content-Length`,
+/// `Transfer-Encoding: chunked`, and `Expect: 100-continue`.
 pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
     let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE * 2);
+    let mut read_scratch: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(4096);
 
     loop {
         let (method, target, _version, header_len, body_mode, keep_alive, expect_continue) = loop {
@@ -313,10 +316,12 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
                 }
             }
 
-            let (res, chunk) = stream.read(Vec::with_capacity(READ_CHUNK_SIZE)).await;
+            read_scratch.clear();
+            let (res, returned) = stream.read(read_scratch).await;
+            read_scratch = returned;
             match res {
                 Ok(0) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => buf.extend_from_slice(&read_scratch[..n]),
                 Err(_) => return,
             }
         };
@@ -335,11 +340,16 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
             BodyMode::ContentLength(cl) => {
                 let needed = header_len + cl;
                 while buf.len() < needed {
-                    let to_read = (needed - buf.len()).min(65536).max(READ_CHUNK_SIZE);
-                    let (res, chunk) = stream.read(Vec::with_capacity(to_read)).await;
+                    read_scratch.clear();
+                    let want = (needed - buf.len()).min(65536).max(READ_CHUNK_SIZE);
+                    if read_scratch.capacity() < want {
+                        read_scratch.reserve(want - read_scratch.capacity());
+                    }
+                    let (res, returned) = stream.read(read_scratch).await;
+                    read_scratch = returned;
                     match res {
                         Ok(0) => return,
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Ok(n) => buf.extend_from_slice(&read_scratch[..n]),
                         Err(_) => return,
                     }
                 }
@@ -364,9 +374,10 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
 
         let is_head = method == Method::HEAD;
         let response = router.dispatch(method, &target, body_slice);
-        let wire = response.encode_http1(keep_alive, is_head);
+        response.encode_http1_into(keep_alive, is_head, &mut write_buf);
 
-        let (write_res, _) = stream.write_all(wire).await;
+        let (write_res, returned_w) = stream.write_all(write_buf).await;
+        write_buf = returned_w;
         if write_res.is_err() {
             return;
         }

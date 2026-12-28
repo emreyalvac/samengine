@@ -110,13 +110,18 @@ impl ApiResponse {
         Self::json(err.status_code(), &err.to_error_response(), pretty)
     }
 
-    /// Writes a complete HTTP/1.1 response into a single contiguous buffer for one `write_all`.
-    pub fn encode_http1(&self, keep_alive: bool, is_head: bool) -> Vec<u8> {
+    /// Writes a complete HTTP/1.1 response into a reusable caller-owned buffer (zero alloc on
+    /// steady-state Keep-Alive connections).
+    #[inline]
+    pub fn encode_http1_into(&self, keep_alive: bool, is_head: bool, out: &mut Vec<u8>) {
+        out.clear();
         let reason = self.status.canonical_reason().unwrap_or("OK");
         let body_len = self.body.len();
         let conn = if keep_alive { "keep-alive" } else { "close" };
-        let cap = 160 + if is_head { 0 } else { body_len };
-        let mut out = Vec::with_capacity(cap);
+        let needed = 160 + if is_head { 0 } else { body_len };
+        if out.capacity() < needed {
+            out.reserve(needed - out.capacity());
+        }
 
         use std::io::Write;
         let _ = write!(
@@ -131,6 +136,12 @@ impl ApiResponse {
         if !is_head && !self.body.is_empty() {
             out.extend_from_slice(&self.body);
         }
+    }
+
+    /// Convenience allocating variant for error paths.
+    pub fn encode_http1(&self, keep_alive: bool, is_head: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_http1_into(keep_alive, is_head, &mut out);
         out
     }
 }

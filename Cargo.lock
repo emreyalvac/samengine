@@ -1040,6 +1040,7 @@ dependencies = [
  "bytes",
  "chrono",
  "flume",
+ "fxhash",
  "http",
  "httparse",
  "matchit",
@@ -1272,6 +1273,7 @@ dependencies = [
  "time",
  "uuid",
  "winapi",
+ "zstd",
 ]
 
 [[package]]

@@ -3,17 +3,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Map, Value};
+use tantivy::TantivyDocument;
 use uuid::Uuid;
 
 use crate::engine::{merge_json_objects, Engine};
 use crate::error::{EngineError, EngineResult, ErrorBody};
+use crate::mapping::raw_json_bytes_to_tantivy_doc;
 use crate::models::{BulkItemResult, BulkResponse};
 use crate::simd;
 
 #[derive(Debug)]
-enum BulkOpKind {
-    Index(Value),
-    Create(Value),
+enum BulkOpKind<'a> {
+    Index(&'a [u8]),
+    Create(&'a [u8]),
     Update {
         doc: Value,
         doc_as_upsert: bool,
@@ -21,7 +23,7 @@ enum BulkOpKind {
     Delete,
 }
 
-impl BulkOpKind {
+impl<'a> BulkOpKind<'a> {
     fn action_name(&self) -> &'static str {
         match self {
             BulkOpKind::Index(_) => "index",
@@ -33,18 +35,29 @@ impl BulkOpKind {
 }
 
 #[derive(Debug)]
-struct BulkOperation {
+struct BulkOperation<'a> {
     index: String,
     id: String,
-    kind: BulkOpKind,
+    kind: BulkOpKind<'a>,
 }
 
-/// Parses Elasticsearch NDJSON (`application/x-ndjson`) bulk request bytes using SIMD `memchr`
-/// line splitting and `simd-json` parsing.
+enum PreparedOp<'a> {
+    Index(EngineResult<TantivyDocument>, &'a [u8]),
+    Create(EngineResult<TantivyDocument>, &'a [u8]),
+    Update { doc: &'a Value, doc_as_upsert: bool },
+    Delete,
+}
+
+/// High-throughput NDJSON (`application/x-ndjson`) bulk processor:
+/// - SIMD `memchr` line splitting
+/// - Zero-copy `simd_json::BorrowedValue` parsing directly into `TantivyDocument`
+/// - Parallel multi-core `TantivyDocument` construction for large batches (`>= 512` ops)
+/// - O(1) existence check via packed `FxHashMap<u64, u64>` (skips `delete_term` for new IDs)
 pub fn execute_bulk(
     engine: &Arc<Engine>,
     default_index: Option<&str>,
     raw_bytes: &[u8],
+    commit_at_end: bool,
 ) -> EngineResult<BulkResponse> {
     let start = Instant::now();
 
@@ -62,7 +75,7 @@ pub fn execute_bulk(
     let ops = parse_ndjson_operations(default_index, raw_bytes)?;
 
     let mut results: Vec<Option<Map<String, Value>>> = (0..ops.len()).map(|_| None).collect();
-    let mut per_index: HashMap<String, Vec<(usize, &BulkOperation)>> = HashMap::new();
+    let mut per_index: HashMap<String, Vec<(usize, &BulkOperation<'_>)>> = HashMap::new();
     for (idx, op) in ops.iter().enumerate() {
         per_index.entry(op.index.clone()).or_default().push((idx, op));
     }
@@ -103,13 +116,15 @@ pub fn execute_bulk(
         let runtime_opt = match managed.runtime_if_ready()? {
             Some(rt) => Some(rt),
             None => {
-                let first_doc = indexed_ops.iter().find_map(|(_, op)| match &op.kind {
-                    BulkOpKind::Index(doc) | BulkOpKind::Create(doc) => Some(doc),
-                    BulkOpKind::Update { doc, .. } => Some(doc),
+                let first_doc: Option<Value> = indexed_ops.iter().find_map(|(_, op)| match &op.kind {
+                    BulkOpKind::Index(raw) | BulkOpKind::Create(raw) => {
+                        simd::parse_json_value(raw).ok()
+                    }
+                    BulkOpKind::Update { doc, .. } => Some(doc.clone()),
                     BulkOpKind::Delete => None,
                 });
                 match first_doc {
-                    Some(doc) => Some(engine.get_or_init_runtime(&concrete_name, doc)?),
+                    Some(doc) => Some(engine.get_or_init_runtime(&concrete_name, &doc)?),
                     None => None,
                 }
             }
@@ -135,47 +150,105 @@ pub fn execute_bulk(
             continue;
         };
 
-        let batch_outcomes = runtime.execute_bulk_batch(|ctx| {
+        // Pre-build TantivyDocuments OUTSIDE the writer lock (parallelized across cores for
+        // batches >= 512 items so SIMD JSON + date/number parsing scales across CPU cores!).
+        let prepared: Vec<PreparedOp<'_>> = if indexed_ops.len() >= 512 {
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4);
+            let chunk_size = (indexed_ops.len() + num_threads - 1) / num_threads;
+            let mapping = &runtime.mapping;
+            let handles = &runtime.handles;
+
+            std::thread::scope(|s| {
+                let mut thread_handles = Vec::with_capacity(num_threads);
+                for chunk in indexed_ops.chunks(chunk_size) {
+                    thread_handles.push(s.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for (_, op) in chunk {
+                            out.push(prepare_single_op(op, mapping, handles));
+                        }
+                        out
+                    }));
+                }
+                let mut all = Vec::with_capacity(indexed_ops.len());
+                for th in thread_handles {
+                    all.extend(th.join().unwrap());
+                }
+                all
+            })
+        } else {
+            indexed_ops
+                .iter()
+                .map(|(_, op)| prepare_single_op(op, &runtime.mapping, &runtime.handles))
+                .collect()
+        };
+
+        // Never stage massive streaming bulk batches in `uncommitted_docs` to keep RAM flat.
+        let stage_raw_on_uncommitted = false;
+        let batch_outcomes = runtime.execute_bulk_batch_with_commit(commit_at_end, |ctx| {
+            ctx.reserve_capacity(indexed_ops.len());
             let mut outcomes = Vec::with_capacity(indexed_ops.len());
-            for (pos, op) in indexed_ops {
-                let (item, failed) = match &op.kind {
-                    BulkOpKind::Index(doc) => match ctx.upsert(&op.id, doc) {
-                        Ok((existed, meta)) => (
-                            BulkItemResult {
-                                _index: concrete_name.clone(),
-                                _type: "_doc".to_string(),
-                                _id: op.id.clone(),
-                                _version: Some(meta.version),
-                                result: Some(
-                                    if existed { "updated" } else { "created" }.to_string(),
+
+            for ((pos, op), prep) in indexed_ops.into_iter().zip(prepared.into_iter()) {
+                let (item, failed) = match prep {
+                    PreparedOp::Index(doc_res, raw_line) => match doc_res {
+                        Ok(doc) => {
+                            let stage = if stage_raw_on_uncommitted {
+                                std::str::from_utf8(raw_line).ok()
+                            } else {
+                                None
+                            };
+                            match ctx.upsert_prebuilt(&op.id, doc, stage) {
+                                Ok((existed, meta)) => (
+                                    BulkItemResult {
+                                        _index: concrete_name.clone(),
+                                        _type: "_doc".to_string(),
+                                        _id: op.id.clone(),
+                                        _version: Some(meta.version),
+                                        result: Some(
+                                            if existed { "updated" } else { "created" }.to_string(),
+                                        ),
+                                        _seq_no: Some(meta.seq_no),
+                                        _primary_term: Some(meta.primary_term),
+                                        status: if existed { 200 } else { 201 },
+                                        error: None,
+                                    },
+                                    false,
                                 ),
-                                _seq_no: Some(meta.seq_no),
-                                _primary_term: Some(meta.primary_term),
-                                status: if existed { 200 } else { 201 },
-                                error: None,
-                            },
-                            false,
-                        ),
+                                Err(e) => error_item(&concrete_name, &op.id, e),
+                            }
+                        }
                         Err(e) => error_item(&concrete_name, &op.id, e),
                     },
-                    BulkOpKind::Create(doc) => match ctx.create(&op.id, doc) {
-                        Ok(meta) => (
-                            BulkItemResult {
-                                _index: concrete_name.clone(),
-                                _type: "_doc".to_string(),
-                                _id: op.id.clone(),
-                                _version: Some(meta.version),
-                                result: Some("created".to_string()),
-                                _seq_no: Some(meta.seq_no),
-                                _primary_term: Some(meta.primary_term),
-                                status: 201,
-                                error: None,
-                            },
-                            false,
-                        ),
+                    PreparedOp::Create(doc_res, raw_line) => match doc_res {
+                        Ok(doc) => {
+                            let stage = if stage_raw_on_uncommitted {
+                                std::str::from_utf8(raw_line).ok()
+                            } else {
+                                None
+                            };
+                            match ctx.create_prebuilt(&op.id, doc, stage) {
+                                Ok(meta) => (
+                                    BulkItemResult {
+                                        _index: concrete_name.clone(),
+                                        _type: "_doc".to_string(),
+                                        _id: op.id.clone(),
+                                        _version: Some(meta.version),
+                                        result: Some("created".to_string()),
+                                        _seq_no: Some(meta.seq_no),
+                                        _primary_term: Some(meta.primary_term),
+                                        status: 201,
+                                        error: None,
+                                    },
+                                    false,
+                                ),
+                                Err(e) => error_item(&concrete_name, &op.id, e),
+                            }
+                        }
                         Err(e) => error_item(&concrete_name, &op.id, e),
                     },
-                    BulkOpKind::Update { doc, doc_as_upsert } => {
+                    PreparedOp::Update { doc, doc_as_upsert } => {
                         match ctx.get_current_doc(&op.id) {
                             Ok(Some(mut existing)) => {
                                 merge_json_objects(&mut existing, doc);
@@ -197,7 +270,7 @@ pub fn execute_bulk(
                                     Err(e) => error_item(&concrete_name, &op.id, e),
                                 }
                             }
-                            Ok(None) if *doc_as_upsert => match ctx.upsert(&op.id, doc) {
+                            Ok(None) if doc_as_upsert => match ctx.upsert(&op.id, doc) {
                                 Ok((_, meta)) => (
                                     BulkItemResult {
                                         _index: concrete_name.clone(),
@@ -234,7 +307,7 @@ pub fn execute_bulk(
                             Err(e) => error_item(&concrete_name, &op.id, e),
                         }
                     }
-                    BulkOpKind::Delete => match ctx.delete(&op.id) {
+                    PreparedOp::Delete => match ctx.delete(&op.id) {
                         Ok((existed, meta)) => (
                             BulkItemResult {
                                 _index: concrete_name.clone(),
@@ -275,10 +348,31 @@ pub fn execute_bulk(
     })
 }
 
-fn parse_ndjson_operations(
+#[inline]
+fn prepare_single_op<'a>(
+    op: &'a BulkOperation<'a>,
+    mapping: &crate::mapping::IndexMapping,
+    handles: &crate::mapping::SchemaFields,
+) -> PreparedOp<'a> {
+    match &op.kind {
+        BulkOpKind::Index(raw) => {
+            PreparedOp::Index(raw_json_bytes_to_tantivy_doc(&op.id, raw, mapping, handles), raw)
+        }
+        BulkOpKind::Create(raw) => {
+            PreparedOp::Create(raw_json_bytes_to_tantivy_doc(&op.id, raw, mapping, handles), raw)
+        }
+        BulkOpKind::Update { doc, doc_as_upsert } => PreparedOp::Update {
+            doc,
+            doc_as_upsert: *doc_as_upsert,
+        },
+        BulkOpKind::Delete => PreparedOp::Delete,
+    }
+}
+
+fn parse_ndjson_operations<'a>(
     default_index: Option<&str>,
-    raw_bytes: &[u8],
-) -> EngineResult<Vec<BulkOperation>> {
+    raw_bytes: &'a [u8],
+) -> EngineResult<Vec<BulkOperation<'a>>> {
     let lines = simd::split_ndjson_lines(raw_bytes);
     let mut ops = Vec::with_capacity(lines.len() / 2 + 1);
     let mut i = 0;
@@ -291,18 +385,20 @@ fn parse_ndjson_operations(
                 i + 1
             )));
         }
-        let action_val = simd::parse_json_value(action_line).map_err(|e| {
+
+        let mut scratch = action_line.to_vec();
+        let action_val = simd_json::to_borrowed_value(&mut scratch).map_err(|e| {
             EngineError::QueryParsing(format!(
                 "failed to parse bulk action JSON at line {}: {e}",
                 i + 1
             ))
         })?;
-        let action_obj = action_val.as_object().ok_or_else(|| {
-            EngineError::QueryParsing(format!(
+        let simd_json::BorrowedValue::Object(action_obj) = &action_val else {
+            return Err(EngineError::QueryParsing(format!(
                 "bulk action at line {} must be a JSON object",
                 i + 1
-            ))
-        })?;
+            )));
+        };
         if action_obj.len() != 1 {
             return Err(EngineError::QueryParsing(format!(
                 "bulk action at line {} must contain exactly one operation key",
@@ -310,17 +406,21 @@ fn parse_ndjson_operations(
             )));
         }
 
-        let (op_name, meta_val) = action_obj.iter().next().unwrap();
-        let meta_obj = meta_val.as_object().ok_or_else(|| {
-            EngineError::QueryParsing(format!(
+        let (op_name_cow, meta_val) = action_obj.iter().next().unwrap();
+        let op_name: &str = op_name_cow.as_ref();
+        let simd_json::BorrowedValue::Object(meta_obj) = meta_val else {
+            return Err(EngineError::QueryParsing(format!(
                 "bulk action metadata at line {} must be a JSON object",
                 i + 1
-            ))
-        })?;
+            )));
+        };
 
         let target_index = meta_obj
             .get("_index")
-            .and_then(|v| v.as_str())
+            .and_then(|v| {
+                use simd_json::prelude::*;
+                v.as_str()
+            })
             .or(default_index)
             .ok_or_else(|| {
                 EngineError::IllegalArgument(format!(
@@ -332,12 +432,15 @@ fn parse_ndjson_operations(
 
         let id_opt = meta_obj
             .get("_id")
-            .and_then(|v| v.as_str())
+            .and_then(|v| {
+                use simd_json::prelude::*;
+                v.as_str()
+            })
             .map(|s| s.to_string());
 
         i += 1;
 
-        match op_name.as_str() {
+        match op_name {
             "index" | "create" => {
                 if i >= lines.len() {
                     return Err(EngineError::IllegalArgument(format!(
@@ -345,13 +448,8 @@ fn parse_ndjson_operations(
                         i
                     )));
                 }
-                let doc = simd::parse_json_value(lines[i]).map_err(|e| {
-                    EngineError::QueryParsing(format!(
-                        "failed to parse bulk document JSON at line {}: {e}",
-                        i + 1
-                    ))
-                })?;
-                if !doc.is_object() {
+                let doc_line = lines[i];
+                if simd::is_all_ascii_whitespace(doc_line) {
                     return Err(EngineError::QueryParsing(format!(
                         "bulk document at line {} must be a JSON object",
                         i + 1
@@ -361,9 +459,9 @@ fn parse_ndjson_operations(
 
                 let id = id_opt.unwrap_or_else(|| Uuid::new_v4().to_string());
                 let kind = if op_name == "index" {
-                    BulkOpKind::Index(doc)
+                    BulkOpKind::Index(doc_line)
                 } else {
-                    BulkOpKind::Create(doc)
+                    BulkOpKind::Create(doc_line)
                 };
                 ops.push(BulkOperation {
                     index: target_index,

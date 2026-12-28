@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use chrono::{DateTime as ChronoDateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{json, Map, Value};
+use simd_json::prelude::*;
+use simd_json::BorrowedValue;
 use tantivy::schema::{
     DateOptions, DateTimePrecision, Field, Schema, SchemaBuilder, FAST, INDEXED, STORED, STRING,
     TEXT,
@@ -542,8 +544,8 @@ fn infer_value_field(
     }
 }
 
-/// Convert a JSON document into a TantivyDocument according to the immutable `IndexMapping`.
-/// Returns the built `TantivyDocument` and any unknown field paths encountered (for logging).
+/// Convert a `serde_json::Value` document into a `TantivyDocument` using a zero-intermediate-Vec
+/// recursive visitor with a single reusable path buffer.
 pub fn json_to_tantivy_doc(
     id: &str,
     source_json: &Value,
@@ -559,94 +561,363 @@ pub fn json_to_tantivy_doc(
     doc.add_text(handles.id_field, id);
     doc.add_text(handles.source_field, raw_source);
 
-    let mut flattened: Vec<(String, &Value)> = Vec::new();
-    let mut object_paths: HashSet<String> = HashSet::new();
-    flatten_object("", obj, &mut flattened, &mut object_paths);
-
-    let mut present_fields: HashSet<String> = object_paths;
+    let mut path_buf = String::with_capacity(64);
     let mut unknown_fields: Vec<String> = Vec::new();
-
-    for (path, value) in flattened {
-        if value.is_null() {
-            continue;
-        }
-        present_fields.insert(path.clone());
-        // Also record ancestor dotted prefixes so `exists` on an object field (e.g. `dashboard`) works!
-        let mut cursor = path.as_str();
-        while let Some(dot) = cursor.rfind('.') {
-            cursor = &cursor[..dot];
-            present_fields.insert(cursor.to_string());
-        }
-
-        if let Some(primary) = mapping.primary_fields.get(&path) {
-            let handle = handles.fields[&primary.name];
-            add_value_to_doc(&mut doc, handle, &primary.name, primary.field_type, value)?;
-
-            for (sub_name, sub_type) in &primary.sub_fields {
-                present_fields.insert(sub_name.clone());
-                let sub_handle = handles.fields[sub_name];
-                add_value_to_doc(&mut doc, sub_handle, sub_name, *sub_type, value)?;
-            }
-        } else if mapping.is_under_flexible_prefix(&path) {
-            // Allowed by subtree `dynamic: true` / `enabled: false` / `object`; preserved in `_source`.
-            unknown_fields.push(path);
-        } else {
-            match mapping.dynamic {
-                DynamicMode::Strict => {
-                    return Err(EngineError::StrictDynamicMapping(format!(
-                        "mapping set to strict, dynamic introduction of [{path}] is not allowed"
-                    )));
-                }
-                DynamicMode::StoreOnly => {
-                    // Preserved intact inside `_source`, not indexed in Tantivy.
-                    unknown_fields.push(path);
-                }
-            }
-        }
-    }
-
-    for field_name in present_fields {
-        doc.add_text(handles.field_names_field, &field_name);
-    }
+    visit_serde_object(
+        obj,
+        &mut path_buf,
+        mapping,
+        handles,
+        &mut doc,
+        &mut unknown_fields,
+    )?;
 
     Ok((doc, unknown_fields))
 }
 
-fn flatten_object<'a>(
-    prefix: &str,
-    obj: &'a Map<String, Value>,
-    out: &mut Vec<(String, &'a Value)>,
-    object_paths: &mut HashSet<String>,
-) {
+fn visit_serde_object(
+    obj: &Map<String, Value>,
+    path_buf: &mut String,
+    mapping: &IndexMapping,
+    handles: &SchemaFields,
+    doc: &mut TantivyDocument,
+    unknown_fields: &mut Vec<String>,
+) -> EngineResult<()> {
+    let base_len = path_buf.len();
     for (k, v) in obj {
-        let path = if prefix.is_empty() {
-            k.clone()
-        } else {
-            format!("{prefix}.{k}")
-        };
+        if base_len > 0 {
+            path_buf.push('.');
+        }
+        path_buf.push_str(k);
+
         match v {
+            Value::Null => {}
             Value::Object(nested) => {
                 if !nested.is_empty() {
-                    object_paths.insert(path.clone());
+                    doc.add_text(handles.field_names_field, path_buf.as_str());
+                    visit_serde_object(nested, path_buf, mapping, handles, doc, unknown_fields)?;
                 }
-                flatten_object(&path, nested, out, object_paths);
             }
             Value::Array(items) => {
                 for item in items {
                     match item {
+                        Value::Null => {}
                         Value::Object(nested) => {
                             if !nested.is_empty() {
-                                object_paths.insert(path.clone());
+                                doc.add_text(handles.field_names_field, path_buf.as_str());
+                                visit_serde_object(
+                                    nested,
+                                    path_buf,
+                                    mapping,
+                                    handles,
+                                    doc,
+                                    unknown_fields,
+                                )?;
                             }
-                            flatten_object(&path, nested, out, object_paths);
                         }
-                        other => out.push((path.clone(), other)),
+                        other => {
+                            index_serde_leaf(
+                                path_buf.as_str(),
+                                other,
+                                mapping,
+                                handles,
+                                doc,
+                                unknown_fields,
+                            )?;
+                        }
                     }
                 }
             }
-            other => out.push((path, other)),
+            other => {
+                index_serde_leaf(
+                    path_buf.as_str(),
+                    other,
+                    mapping,
+                    handles,
+                    doc,
+                    unknown_fields,
+                )?;
+            }
+        }
+
+        path_buf.truncate(base_len);
+    }
+    Ok(())
+}
+
+#[inline]
+fn index_serde_leaf(
+    path: &str,
+    value: &Value,
+    mapping: &IndexMapping,
+    handles: &SchemaFields,
+    doc: &mut TantivyDocument,
+    unknown_fields: &mut Vec<String>,
+) -> EngineResult<()> {
+    doc.add_text(handles.field_names_field, path);
+    if let Some(primary) = mapping.primary_fields.get(path) {
+        let handle = handles.fields[&primary.name];
+        add_value_to_doc(doc, handle, &primary.name, primary.field_type, value)?;
+        for (sub_name, sub_type) in &primary.sub_fields {
+            doc.add_text(handles.field_names_field, sub_name);
+            let sub_handle = handles.fields[sub_name];
+            add_value_to_doc(doc, sub_handle, sub_name, *sub_type, value)?;
+        }
+    } else if mapping.is_under_flexible_prefix(path) {
+        unknown_fields.push(path.to_string());
+    } else {
+        match mapping.dynamic {
+            DynamicMode::Strict => {
+                return Err(EngineError::StrictDynamicMapping(format!(
+                    "mapping set to strict, dynamic introduction of [{path}] is not allowed"
+                )));
+            }
+            DynamicMode::StoreOnly => {
+                unknown_fields.push(path.to_string());
+            }
         }
     }
+    Ok(())
+}
+
+/// Zero-copy fast path for `_bulk` ingestion: parses raw NDJSON line bytes via
+/// `simd_json::to_borrowed_value` (borrowing string keys/values directly from the buffer) and
+/// builds a `TantivyDocument` without `serde_json::Value` or `serde_json::to_string`.
+pub fn raw_json_bytes_to_tantivy_doc(
+    id: &str,
+    raw_line: &[u8],
+    mapping: &IndexMapping,
+    handles: &SchemaFields,
+) -> EngineResult<TantivyDocument> {
+    let raw_str = std::str::from_utf8(raw_line)
+        .map_err(|e| EngineError::QueryParsing(format!("invalid UTF-8 in document JSON: {e}")))?;
+
+    let mut scratch = raw_line.to_vec();
+    let borrowed = simd_json::to_borrowed_value(&mut scratch)
+        .map_err(|e| EngineError::QueryParsing(format!("failed to parse document JSON: {e}")))?;
+
+    let BorrowedValue::Object(obj) = &borrowed else {
+        return Err(EngineError::MapperParsing(
+            "document body must be a JSON object".to_string(),
+        ));
+    };
+
+    let mut doc = TantivyDocument::new();
+    doc.add_text(handles.id_field, id);
+    doc.add_text(handles.source_field, raw_str);
+
+    let mut path_buf = String::with_capacity(64);
+    visit_borrowed_object(obj.as_ref(), &mut path_buf, mapping, handles, &mut doc)?;
+    Ok(doc)
+}
+
+fn visit_borrowed_object(
+    obj: &simd_json::borrowed::Object<'_>,
+    path_buf: &mut String,
+    mapping: &IndexMapping,
+    handles: &SchemaFields,
+    doc: &mut TantivyDocument,
+) -> EngineResult<()> {
+    let base_len = path_buf.len();
+    for (k, v) in obj.iter() {
+        let key_str: &str = k.as_ref();
+        if base_len == 0 {
+            // Fast path: top-level field needs zero copy into `path_buf` for leaf values!
+            match v {
+                BorrowedValue::Static(simd_json::StaticNode::Null) => {}
+                BorrowedValue::Object(nested) => {
+                    if !nested.is_empty() {
+                        doc.add_text(handles.field_names_field, key_str);
+                        path_buf.push_str(key_str);
+                        visit_borrowed_object(nested.as_ref(), path_buf, mapping, handles, doc)?;
+                        path_buf.truncate(0);
+                    }
+                }
+                BorrowedValue::Array(items) => {
+                    for item in items.iter() {
+                        match item {
+                            BorrowedValue::Static(simd_json::StaticNode::Null) => {}
+                            BorrowedValue::Object(nested) => {
+                                if !nested.is_empty() {
+                                    doc.add_text(handles.field_names_field, key_str);
+                                    path_buf.push_str(key_str);
+                                    visit_borrowed_object(
+                                        nested.as_ref(),
+                                        path_buf,
+                                        mapping,
+                                        handles,
+                                        doc,
+                                    )?;
+                                    path_buf.truncate(0);
+                                }
+                            }
+                            other => {
+                                index_borrowed_leaf(key_str, other, mapping, handles, doc)?;
+                            }
+                        }
+                    }
+                }
+                other => {
+                    index_borrowed_leaf(key_str, other, mapping, handles, doc)?;
+                }
+            }
+            continue;
+        }
+
+        path_buf.push('.');
+        path_buf.push_str(key_str);
+        match v {
+            BorrowedValue::Static(simd_json::StaticNode::Null) => {}
+            BorrowedValue::Object(nested) => {
+                if !nested.is_empty() {
+                    doc.add_text(handles.field_names_field, path_buf.as_str());
+                    visit_borrowed_object(nested.as_ref(), path_buf, mapping, handles, doc)?;
+                }
+            }
+            BorrowedValue::Array(items) => {
+                for item in items.iter() {
+                    match item {
+                        BorrowedValue::Static(simd_json::StaticNode::Null) => {}
+                        BorrowedValue::Object(nested) => {
+                            if !nested.is_empty() {
+                                doc.add_text(handles.field_names_field, path_buf.as_str());
+                                visit_borrowed_object(
+                                    nested.as_ref(),
+                                    path_buf,
+                                    mapping,
+                                    handles,
+                                    doc,
+                                )?;
+                            }
+                        }
+                        other => {
+                            index_borrowed_leaf(path_buf.as_str(), other, mapping, handles, doc)?;
+                        }
+                    }
+                }
+            }
+            other => {
+                index_borrowed_leaf(path_buf.as_str(), other, mapping, handles, doc)?;
+            }
+        }
+        path_buf.truncate(base_len);
+    }
+    Ok(())
+}
+
+#[inline]
+fn index_borrowed_leaf(
+    path: &str,
+    value: &BorrowedValue<'_>,
+    mapping: &IndexMapping,
+    handles: &SchemaFields,
+    doc: &mut TantivyDocument,
+) -> EngineResult<()> {
+    doc.add_text(handles.field_names_field, path);
+    if let Some(primary) = mapping.primary_fields.get(path) {
+        let handle = handles.fields[&primary.name];
+        add_borrowed_value_to_doc(doc, handle, &primary.name, primary.field_type, value)?;
+        for (sub_name, sub_type) in &primary.sub_fields {
+            doc.add_text(handles.field_names_field, sub_name);
+            let sub_handle = handles.fields[sub_name];
+            add_borrowed_value_to_doc(doc, sub_handle, sub_name, *sub_type, value)?;
+        }
+    } else if !mapping.is_under_flexible_prefix(path) && mapping.dynamic == DynamicMode::Strict {
+        return Err(EngineError::StrictDynamicMapping(format!(
+            "mapping set to strict, dynamic introduction of [{path}] is not allowed"
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn add_borrowed_value_to_doc(
+    doc: &mut TantivyDocument,
+    field: Field,
+    field_name: &str,
+    field_type: FieldType,
+    value: &BorrowedValue<'_>,
+) -> EngineResult<()> {
+    match field_type {
+        FieldType::Text | FieldType::Keyword => {
+            if let Some(s) = value.as_str() {
+                doc.add_text(field, s);
+            } else if let Some(b) = value.as_bool() {
+                doc.add_text(field, if b { "true" } else { "false" });
+            } else if let Some(n) = value.as_i64() {
+                doc.add_text(field, &n.to_string());
+            } else if let Some(n) = value.as_u64() {
+                doc.add_text(field, &n.to_string());
+            } else if let Some(f) = value.as_f64() {
+                doc.add_text(field, &f.to_string());
+            } else {
+                return Err(EngineError::MapperParsing(format!(
+                    "failed to parse field [{field_name}] of type [{}]: expected string value",
+                    field_type.as_str()
+                )));
+            }
+        }
+        FieldType::Long | FieldType::Integer => {
+            let n = value
+                .as_i64()
+                .or_else(|| value.as_u64().map(|u| u as i64))
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                .ok_or_else(|| {
+                    EngineError::MapperParsing(format!(
+                        "failed to parse field [{field_name}] of type [{}]: invalid integer",
+                        field_type.as_str()
+                    ))
+                })?;
+            doc.add_i64(field, n);
+        }
+        FieldType::Float | FieldType::Double => {
+            let n = value
+                .as_f64()
+                .or_else(|| value.as_i64().map(|i| i as f64))
+                .or_else(|| value.as_u64().map(|u| u as f64))
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                .ok_or_else(|| {
+                    EngineError::MapperParsing(format!(
+                        "failed to parse field [{field_name}] of type [{}]: invalid float",
+                        field_type.as_str()
+                    ))
+                })?;
+            doc.add_f64(field, n);
+        }
+        FieldType::Boolean => {
+            let b = value
+                .as_bool()
+                .or_else(|| {
+                    value.as_str().and_then(|s| match s {
+                        "true" | "TRUE" => Some(true),
+                        "false" | "FALSE" => Some(false),
+                        _ => None,
+                    })
+                })
+                .ok_or_else(|| {
+                    EngineError::MapperParsing(format!(
+                        "failed to parse field [{field_name}] of type [boolean]: invalid value"
+                    ))
+                })?;
+            doc.add_bool(field, b);
+        }
+        FieldType::Date => {
+            let dt = if let Some(s) = value.as_str() {
+                parse_date_str(s)
+            } else if let Some(ms) = value.as_i64() {
+                Some(TantivyDateTime::from_timestamp_millis(ms))
+            } else {
+                None
+            }
+            .ok_or_else(|| {
+                EngineError::MapperParsing(format!(
+                    "failed to parse field [{field_name}] of type [date]: invalid date"
+                ))
+            })?;
+            doc.add_date(field, dt);
+        }
+    }
+    Ok(())
 }
 
 fn add_value_to_doc(
@@ -759,28 +1030,31 @@ pub fn parse_iso_date_strict(s: &str) -> Option<TantivyDateTime> {
     None
 }
 
+#[inline]
+pub fn parse_date_str(s: &str) -> Option<TantivyDateTime> {
+    let trimmed = s.trim();
+    if trimmed == "now" {
+        return Some(TantivyDateTime::from_timestamp_millis(
+            Utc::now().timestamp_millis(),
+        ));
+    }
+    if let Some(dt) = parse_date_math(trimmed) {
+        return Some(dt);
+    }
+    if let Some(dt) = parse_iso_date_strict(trimmed) {
+        return Some(dt);
+    }
+    if let Ok(ms) = trimmed.parse::<i64>() {
+        return Some(TantivyDateTime::from_timestamp_millis(ms));
+    }
+    None
+}
+
 /// Parses a JSON value into a Tantivy `DateTime` (supports RFC3339, `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`,
 /// `now` expressions, and Unix epoch milliseconds).
 pub fn parse_date_value(v: &Value) -> Option<TantivyDateTime> {
     match v {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed == "now" {
-                return Some(TantivyDateTime::from_timestamp_millis(
-                    Utc::now().timestamp_millis(),
-                ));
-            }
-            if let Some(dt) = parse_date_math(trimmed) {
-                return Some(dt);
-            }
-            if let Some(dt) = parse_iso_date_strict(trimmed) {
-                return Some(dt);
-            }
-            if let Ok(ms) = trimmed.parse::<i64>() {
-                return Some(TantivyDateTime::from_timestamp_millis(ms));
-            }
-            None
-        }
+        Value::String(s) => parse_date_str(s),
         Value::Number(n) => n.as_i64().map(TantivyDateTime::from_timestamp_millis),
         _ => None,
     }
