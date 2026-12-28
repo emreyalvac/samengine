@@ -118,7 +118,13 @@ Unsupported query types, unknown fields on user indices, or sorting/aggregating 
 
 ### Not implemented
 
-Distributed sharding/replication, Painless scripting (`script_fields` with scripts), true Lucene block-join `nested`/`has_child`/`has_parent`, vector/kNN search, `fuzzy`/`regexp`, `cardinality`/`percentiles`/`composite` aggregations, `highlight`, `scroll`, and `search_after`.
+- Distributed sharding / replication
+- Painless scripting (`script_fields` with scripts)
+- True Lucene block-join `nested` / `has_child` / `has_parent`
+- Vector / kNN search
+- Additional query types: `fuzzy`, `regexp`
+- Additional aggregation types beyond the list above: `cardinality`, `percentiles`, `composite`
+- `highlight`, `scroll`, `search_after`
 
 ## Design notes
 
