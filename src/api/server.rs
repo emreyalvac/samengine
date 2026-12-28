@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use http::{Method, StatusCode};
 use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
-use monoio::net::{TcpListener, TcpStream};
+use monoio::net::TcpStream;
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::{debug, info, warn};
 
@@ -17,9 +17,7 @@ const READ_CHUNK_SIZE: usize = 8192;
 const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Binds a `SO_REUSEADDR` + `SO_REUSEPORT` TCP listener so each thread-per-core `monoio` worker
-/// can accept connections independently via kernel load balancing.
-pub fn bind_reuseport_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+fn bind_std_listener(addr: SocketAddr, reuse_port: bool) -> std::io::Result<std::net::TcpListener> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -27,17 +25,21 @@ pub fn bind_reuseport_listener(addr: SocketAddr) -> std::io::Result<TcpListener>
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
-    socket.set_reuse_port(true)?;
-    socket.set_nonblocking(true)?;
+    if reuse_port {
+        socket.set_reuse_port(true)?;
+    }
     socket.bind(&addr.into())?;
-    socket.listen(1024)?;
-
-    let std_listener: std::net::TcpListener = socket.into();
-    TcpListener::from_std(std_listener)
+    socket.listen(2048)?;
+    Ok(socket.into())
 }
 
-/// Runs a `monoio` thread-per-core server pool (`workers` threads, each running its own
-/// `FusionDriver` runtime with an independent `SO_REUSEPORT` accept loop).
+/// Runs a `monoio` thread-per-core server pool.
+///
+/// - On **Linux**, each worker binds its own `SO_REUSEPORT` `monoio::net::TcpListener` on
+///   `io_uring` (kernel hashes connections evenly across all cores).
+/// - On **macOS / BSD**, where `SO_REUSEPORT` does not load-balance across listeners, a dedicated
+///   acceptor thread distributes accepted sockets round-robin across all `monoio` (`kqueue`)
+///   worker threads so every CPU core stays evenly utilized.
 pub fn run_multicore_server(
     addr: SocketAddr,
     router: Arc<ApiRouter>,
@@ -48,36 +50,88 @@ pub fn run_multicore_server(
         %addr,
         workers,
         storage = router.engine().storage_mode(),
-        driver = if cfg!(target_os = "linux") { "monoio (io_uring/fusion)" } else { "monoio (kqueue/fusion)" },
+        driver = if cfg!(target_os = "linux") {
+            "monoio (io_uring/fusion + SO_REUSEPORT)"
+        } else {
+            "monoio (kqueue/fusion + round-robin multi-core)"
+        },
         "sam_engine listening"
     );
 
-    let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+    #[cfg(target_os = "linux")]
+    {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for worker_id in 1..workers {
+            let router_clone = Arc::clone(&router);
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("sam-worker-{worker_id}"))
+                    .spawn(move || {
+                        if let Err(err) = run_reuseport_worker(addr, router_clone, false) {
+                            warn!(worker_id, %err, "monoio worker exited with error");
+                        }
+                    })?,
+            );
+        }
+        run_reuseport_worker(addr, router, true)?;
+        for h in handles {
+            let _ = h.join();
+        }
+        Ok(())
+    }
 
-    for worker_id in 1..workers {
-        let router_clone = Arc::clone(&router);
-        handles.push(
-            std::thread::Builder::new()
-                .name(format!("sam-worker-{worker_id}"))
-                .spawn(move || {
-                    if let Err(err) = run_worker_loop(addr, router_clone, false) {
-                        warn!(worker_id, %err, "monoio worker exited with error");
+    #[cfg(not(target_os = "linux"))]
+    {
+        let listener = bind_std_listener(addr, false)?;
+        let mut senders = Vec::with_capacity(workers);
+        let mut handles = Vec::with_capacity(workers);
+
+        for worker_id in 0..workers {
+            let (tx, rx) = flume::unbounded::<std::net::TcpStream>();
+            senders.push(tx);
+            let router_clone = Arc::clone(&router);
+            let enable_refresh = worker_id == 0;
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("sam-worker-{worker_id}"))
+                    .spawn(move || {
+                        if let Err(err) =
+                            run_channel_worker(rx, router_clone, enable_refresh)
+                        {
+                            warn!(worker_id, %err, "monoio worker exited with error");
+                        }
+                    })?,
+            );
+        }
+
+        let mut next_worker = 0usize;
+        for incoming in listener.incoming() {
+            match incoming {
+                Ok(std_stream) => {
+                    let _ = std_stream.set_nodelay(true);
+                    let _ = std_stream.set_nonblocking(true);
+                    let target = next_worker % workers;
+                    next_worker = next_worker.wrapping_add(1);
+                    if senders[target].send(std_stream).is_err() {
+                        warn!(target, "worker channel closed");
                     }
-                })?,
-        );
-    }
+                }
+                Err(err) => {
+                    warn!(%err, "accept error");
+                }
+            }
+        }
 
-    // Worker 0 runs on the main thread and also drives the background auto-refresh timer.
-    run_worker_loop(addr, router, true)?;
-
-    for h in handles {
-        let _ = h.join();
+        drop(senders);
+        for h in handles {
+            let _ = h.join();
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-/// Runs a single `monoio` `FusionDriver` worker accept loop.
-pub fn run_worker_loop(
+#[cfg(target_os = "linux")]
+fn run_reuseport_worker(
     addr: SocketAddr,
     router: Arc<ApiRouter>,
     enable_auto_refresh: bool,
@@ -87,20 +141,10 @@ pub fn run_worker_loop(
         .build()?;
 
     rt.block_on(async move {
-        if enable_auto_refresh {
-            if let Some(interval_dur) = router.engine().config.auto_refresh_interval {
-                let engine = Arc::clone(router.engine());
-                monoio::spawn(async move {
-                    let mut ticker = monoio::time::interval(interval_dur);
-                    loop {
-                        ticker.tick().await;
-                        engine.refresh_dirty_indices();
-                    }
-                });
-            }
-        }
-
-        let listener = bind_reuseport_listener(addr)?;
+        spawn_refresh_timer(&router, enable_auto_refresh);
+        let std_listener = bind_std_listener(addr, true)?;
+        std_listener.set_nonblocking(true)?;
+        let listener = monoio::net::TcpListener::from_std(std_listener)?;
         loop {
             match listener.accept().await {
                 Ok((stream, _peer)) => {
@@ -110,12 +154,53 @@ pub fn run_worker_loop(
                         handle_connection(stream, router_c).await;
                     });
                 }
-                Err(err) => {
-                    warn!(%err, "accept error");
-                }
+                Err(err) => warn!(%err, "accept error"),
             }
         }
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_channel_worker(
+    rx: flume::Receiver<std::net::TcpStream>,
+    router: Arc<ApiRouter>,
+    enable_auto_refresh: bool,
+) -> std::io::Result<()> {
+    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+        .enable_timer()
+        .build()?;
+
+    rt.block_on(async move {
+        spawn_refresh_timer(&router, enable_auto_refresh);
+        while let Ok(std_stream) = rx.recv_async().await {
+            match TcpStream::from_std(std_stream) {
+                Ok(stream) => {
+                    let router_c = Arc::clone(&router);
+                    monoio::spawn(async move {
+                        handle_connection(stream, router_c).await;
+                    });
+                }
+                Err(err) => debug!(%err, "failed to adopt tcp stream into monoio"),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn spawn_refresh_timer(router: &Arc<ApiRouter>, enable_auto_refresh: bool) {
+    if !enable_auto_refresh {
+        return;
+    }
+    if let Some(interval_dur) = router.engine().config.auto_refresh_interval {
+        let engine = Arc::clone(router.engine());
+        monoio::spawn(async move {
+            let mut ticker = monoio::time::interval(interval_dur);
+            loop {
+                ticker.tick().await;
+                engine.refresh_dirty_indices();
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -131,8 +216,7 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
     let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE * 2);
 
     loop {
-        // 1. Read until complete HTTP headers are present in `buf`.
-        let (method, target, version, header_len, body_mode, keep_alive, expect_continue) = loop {
+        let (method, target, _version, header_len, body_mode, keep_alive, expect_continue) = loop {
             if !buf.is_empty() {
                 let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
                 let mut req = httparse::Request::new(&mut headers);
@@ -231,13 +315,11 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
 
             let (res, chunk) = stream.read(Vec::with_capacity(READ_CHUNK_SIZE)).await;
             match res {
-                Ok(0) => return, // clean EOF
+                Ok(0) => return,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 Err(_) => return,
             }
         };
-
-        let _ = version;
 
         if expect_continue {
             let (res, _) = stream
@@ -248,7 +330,6 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
             }
         }
 
-        // 2. Read request body according to `body_mode`.
         let (body_owned, total_consumed): (Option<Vec<u8>>, usize) = match body_mode {
             BodyMode::Empty => (None, header_len),
             BodyMode::ContentLength(cl) => {
@@ -281,7 +362,6 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
             None => &buf[header_len..total_consumed],
         };
 
-        // 3. Dispatch synchronously through `matchit` radix tree + engine.
         let is_head = method == Method::HEAD;
         let response = router.dispatch(method, &target, body_slice);
         let wire = response.encode_http1(keep_alive, is_head);
@@ -291,7 +371,6 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
             return;
         }
 
-        // 4. Advance connection buffer (supports Keep-Alive & HTTP/1.1 pipelining).
         if total_consumed >= buf.len() {
             buf.clear();
         } else {
@@ -304,8 +383,6 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
     }
 }
 
-/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body starting at `buf[offset..]`.
-/// Returns `Some((decoded_payload, raw_bytes_consumed))` or `None` on framing error / EOF.
 async fn read_chunked_body(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -315,7 +392,6 @@ async fn read_chunked_body(
     let mut pos = offset;
 
     loop {
-        // Ensure chunk-size line (`<hex>\r\n`) is available.
         let line_end = loop {
             if let Some(rel) = find_crlf(&buf[pos..]) {
                 break pos + rel;
@@ -330,10 +406,9 @@ async fn read_chunked_body(
         let size_line = std::str::from_utf8(&buf[pos..line_end]).ok()?;
         let hex_part = size_line.split(';').next()?.trim();
         let chunk_size = usize::from_str_radix(hex_part, 16).ok()?;
-        pos = line_end + 2; // skip `\r\n`
+        pos = line_end + 2;
 
         if chunk_size == 0 {
-            // Consume trailing headers until empty `\r\n`.
             loop {
                 let trailer_end = loop {
                     if let Some(rel) = find_crlf(&buf[pos..]) {
@@ -357,7 +432,6 @@ async fn read_chunked_body(
             return None;
         }
 
-        // Ensure `chunk_size + 2` (data + `\r\n`) bytes are buffered.
         let needed = pos + chunk_size + 2;
         while buf.len() < needed {
             let to_read = (needed - buf.len()).min(65536).max(READ_CHUNK_SIZE);

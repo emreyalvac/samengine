@@ -10,14 +10,14 @@ use serde_json::{Map, Value};
 use tantivy::aggregation::AggregationCollector;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::schema::Value as TantivyValue;
-use tantivy::{DocAddress, Score, TantivyDocument};
+use tantivy::{DateTime as TantivyDateTime, DocAddress, Order, Score, TantivyDocument};
 
 use crate::dsl::aggs::parse_and_validate_aggs;
 use crate::dsl::query::{build_tantivy_query, parse_query, QueryNode};
 use crate::dsl::sort::{parse_sort, MultiSortCollector, SortClause, SortOrder, SortTarget};
 use crate::engine::IndexRuntime;
 use crate::error::{EngineError, EngineResult};
-use crate::mapping::parse_date_value;
+use crate::mapping::{parse_date_value, FieldType};
 use crate::models::{HitsEnvelope, SearchHit, SearchResponse, ShardsInfo, TotalHits};
 
 #[derive(Debug, Clone)]
@@ -365,6 +365,73 @@ pub fn execute_search(
                 .collect();
             (count, hits, None)
         }
+    } else if sort_clauses.len() == 1
+        && matches!(
+            &sort_clauses[0].target,
+            SortTarget::FastField {
+                field_type: FieldType::Long
+                    | FieldType::Integer
+                    | FieldType::Float
+                    | FieldType::Double
+                    | FieldType::Date
+                    | FieldType::Boolean,
+                ..
+            }
+        )
+    {
+        // Zero-allocation fast path using Tantivy's native typed columnar TopDocs collector.
+        let (field_name, field_type) = match &sort_clauses[0].target {
+            SortTarget::FastField { name, field_type } => (name.as_str(), *field_type),
+            _ => unreachable!(),
+        };
+        let order = match sort_clauses[0].order {
+            SortOrder::Asc => Order::Asc,
+            SortOrder::Desc => Order::Desc,
+        };
+        let base_top = TopDocs::with_limit(req.size).and_offset(req.from);
+
+        macro_rules! run_typed_sort {
+            ($ty:ty, $to_json:expr) => {{
+                let top_docs = base_top.order_by_fast_field::<$ty>(field_name, order);
+                if let Some(aggs) = aggs_req {
+                    let agg_collector = AggregationCollector::from_aggs(aggs, Default::default());
+                    let (count, docs, agg_res) =
+                        searcher.search(&tantivy_query, &(Count, top_docs, agg_collector))?;
+                    let val = serde_json::to_value(&agg_res)
+                        .map_err(|e| EngineError::Internal(e.to_string()))?;
+                    let hits = docs
+                        .into_iter()
+                        .map(|(v, addr)| (addr, None, Some(vec![$to_json(v)])))
+                        .collect();
+                    (count, hits, Some(val))
+                } else {
+                    let (count, docs) = searcher.search(&tantivy_query, &(Count, top_docs))?;
+                    let hits = docs
+                        .into_iter()
+                        .map(|(v, addr)| (addr, None, Some(vec![$to_json(v)])))
+                        .collect();
+                    (count, hits, None)
+                }
+            }};
+        }
+
+        match field_type {
+            FieldType::Float | FieldType::Double => {
+                run_typed_sort!(f64, |v: f64| serde_json::json!(v))
+            }
+            FieldType::Long | FieldType::Integer => {
+                run_typed_sort!(i64, |v: i64| serde_json::json!(v))
+            }
+            FieldType::Date => {
+                run_typed_sort!(TantivyDateTime, |dt: TantivyDateTime| serde_json::json!(
+                    dt.into_timestamp_millis()
+                ))
+            }
+            FieldType::Boolean => {
+                run_typed_sort!(bool, |b: bool| serde_json::json!(b))
+            }
+            _ => unreachable!(),
+        }
     } else {
         let include_score = sort_clauses
             .iter()
@@ -424,7 +491,11 @@ pub fn execute_search(
         let fields_out = build_docvalue_fields(&parsed_source, &req.docvalue_fields);
         let source_opt = req.source_filter.apply(parsed_source);
 
-        let meta = runtime.doc_meta(&id);
+        let meta = if req.include_version || req.include_seq_no {
+            runtime.doc_meta(&id)
+        } else {
+            None
+        };
         let version_opt = if req.include_version {
             Some(meta.map(|m| m.version).unwrap_or(1))
         } else {

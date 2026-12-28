@@ -104,9 +104,10 @@ impl IndexRuntime {
     }
 
     /// Lock-free (writer-free) single-document lookup by `_id`.
-    /// Checks the uncommitted real-time buffer first, then falls back to the latest committed reader.
+    /// Checks the uncommitted real-time buffer only when `dirty` is set, avoiding shared RwLock
+    /// cache-line contention on clean read paths.
     pub fn get_doc_source(&self, id: &str) -> EngineResult<Option<Value>> {
-        {
+        if self.dirty.load(Ordering::Acquire) {
             let pending = self
                 .uncommitted_docs
                 .read()

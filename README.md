@@ -136,7 +136,7 @@ Unsupported query types, unknown fields on user indices, or sorting/aggregating 
 
 **Internal fields & fast fields.** Every schema includes `_id` (`STRING | STORED`), `_source` (`STORED` raw JSON to avoid type loss), and `_field_names` (`STRING`, storing all present non-null field paths so `exists` works across all types including `text`). All non-`text` fields are indexed with `FAST`, so sorting (`MultiSortCollector`) and aggregations read directly from columnar storage without touching `_source`.
 
-**HTTP & SIMD hot paths.** Instead of a generic framework + Tower middleware stack, `sam_engine` runs a thread-per-core `monoio` worker pool (`SO_REUSEPORT` + `TCP_NODELAY`), parses HTTP/1.1 with SIMD-accelerated `httparse` (Keep-Alive, pipelining, `Content-Length`, `Transfer-Encoding: chunked`, `Expect: 100-continue`), dispatches synchronously through a pre-compiled `matchit` radix tree, and uses `mimalloc` as the global allocator. Incoming JSON and NDJSON payloads are parsed with `simd-json` and `memchr`, and `src/simd.rs` provides explicit AArch64 NEON / x86_64 SSE2 routines for ASCII whitespace scanning, index-name validation, ASCII lowercasing, and score/metric reductions.
+**HTTP & SIMD hot paths.** Instead of a generic framework + Tower middleware stack, `sam_engine` runs a thread-per-core `monoio` worker pool (`io_uring` + `SO_REUSEPORT` on Linux; round-robin multi-core connection dispatch over `kqueue` on macOS/BSD, with `TCP_NODELAY`), parses HTTP/1.1 with SIMD-accelerated `httparse` (Keep-Alive, pipelining, `Content-Length`, `Transfer-Encoding: chunked`, `Expect: 100-continue`), dispatches synchronously through a pre-compiled `matchit` radix tree, and uses `mimalloc` as the global allocator. Single-column numeric/date/boolean sorting takes Tantivy's zero-allocation `TopDocs::order_by_fast_field` path, and clean read paths skip uncommitted/version `RwLock` checks. Incoming JSON and NDJSON payloads are parsed with `simd-json` and `memchr`, and `src/simd.rs` provides explicit AArch64 NEON / x86_64 SSE2 routines for ASCII whitespace scanning, index-name validation, ASCII lowercasing, and score/metric reductions.
 
 **Concurrency & commits.** The index registry is behind `Arc<RwLock<HashMap<...>>>`. Search and `GET _doc` paths never acquire the `IndexWriter` mutex: `IndexReader` runs with `ReloadPolicy::Manual` for lock-free MVCC reads, while a small per-index uncommitted map gives `GET _doc/{id}` immediate read-your-writes consistency without committing on every write. `_bulk` acquires the writer once and commits once at the end of the batch; single writes become searchable on `_refresh`, `?refresh=true`, or the background `monoio` timer tick.
 
@@ -167,6 +167,20 @@ src/
     ├── bulk.rs        # SIMD NDJSON parser & single-commit bulk execution
     └── kibana.rs      # cluster, alias, template, _field_caps, _msearch, _mget
 ```
+
+## Benchmarks (`doc_count`: 10,000,000)
+
+Measured on Apple M4 (10 cores, 16 GB RAM), `--release` build (`opt-level = 3`, `lto = "thin"`, `SAM_WORKERS=10`, `RUST_LOG=error`, `?pretty=false`), **`doc_count = 10,000,000`** live documents in RAM:
+
+| Stage | Workload (`doc_count = 10,000,000`) | Throughput | p50 | p95 | p99 | Errors |
+|---|---|---:|---:|---:|---:|---:|
+| **Bulk ingest** | 400 × 25,000 NDJSON docs (2,084.9 MB, commit per batch) | **63,134 docs/s** (158.4 s) | — | — | — | 0 |
+| **Full-text + filter + sort** | `bool` (`match` AND + `term` + `range`) + `sort` (`price desc`), 32 conns, 10s (25.7k matches) | **295.7 req/s** | 103.5 ms | 147.9 ms | 173.7 ms | 0% |
+| **Heavy aggregations** | `terms` + nested `avg` + `min`/`max`/`sum` + `date_histogram` (1.25M matched docs), 16 conns, 10s | **247.4 req/s** | 67.2 ms | 100.3 ms | 132.1 ms | 0% |
+| **Point lookup** | `GET /bench/_doc/9500000`, 128 conns, 10s (fastest: 20.5 µs) | **202,735 req/s** | 0.31 ms | 1.61 ms | 5.95 ms | 0% |
+| **Mixed read + write storm** | 32 `_search` readers + 8 continuous `PUT _doc` writers + `_refresh` every 1s, 10s | **292.7 read/s** + **13,594 upserts** | 104.6 ms | 149.4 ms | 193.6 ms | 0% |
+
+Memory footprint (`doc_count = 10,000,000`): **2,923 MB RSS** immediately after ingesting 10M documents, settling to **2,113 MB RSS** during compaction.
 
 ## Adding persistence (WAL + snapshots / MmapDirectory)
 

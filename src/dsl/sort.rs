@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use tantivy::collector::{Collector, SegmentCollector};
@@ -223,7 +224,7 @@ pub struct SortedHit {
     pub doc_address: DocAddress,
     pub score: Score,
     pub sort_values: Vec<SortValue>,
-    orders: Vec<SortOrder>,
+    orders: Arc<[SortOrder]>,
 }
 
 impl PartialEq for SortedHit {
@@ -291,7 +292,7 @@ enum SegmentColumnReader {
 pub struct MultiSortSegmentCollector {
     segment_ord: SegmentOrdinal,
     readers: Vec<SegmentColumnReader>,
-    orders: Vec<SortOrder>,
+    orders: Arc<[SortOrder]>,
     cap: usize,
     heap: BinaryHeap<SortedHit>,
 }
@@ -333,7 +334,7 @@ impl Collector for MultiSortCollector {
         Ok(MultiSortSegmentCollector {
             segment_ord: segment_local_id,
             readers,
-            orders,
+            orders: Arc::from(orders),
             cap: self.cap(),
             heap: BinaryHeap::with_capacity(self.cap().min(1024) + 1),
         })
@@ -409,7 +410,7 @@ impl SegmentCollector for MultiSortSegmentCollector {
             doc_address: DocAddress::new(self.segment_ord, doc),
             score,
             sort_values,
-            orders: self.orders.clone(),
+            orders: Arc::clone(&self.orders),
         };
 
         if self.heap.len() < self.cap {
