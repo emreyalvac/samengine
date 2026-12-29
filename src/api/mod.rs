@@ -1,22 +1,29 @@
+pub mod auth;
 pub mod bulk;
+pub mod compression;
 pub mod handlers;
 pub mod http;
 pub mod kibana;
+pub mod metrics;
 pub mod server;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use ::http::{Method, StatusCode};
 use matchit::Router as RadixRouter;
 use tracing::{debug, warn};
 
-use crate::api::http::{percent_decode, ApiRequest, ApiResponse};
+use crate::api::auth::AuthConfig;
+use crate::api::http::{percent_decode, ApiRequest, ApiResponse, RequestHeaders};
+use crate::api::metrics::{MetricRoute, MetricsRegistry};
 use crate::engine::Engine;
 use crate::error::EngineResult;
 
 #[derive(Debug, Clone, Copy)]
 enum RouteId {
     Root,
+    Metrics,
     Nodes,
     ClusterHealth,
     ClusterHealthIndex,
@@ -47,6 +54,7 @@ enum RouteId {
     SearchGlobal,
     CountGlobal,
     RefreshGlobal,
+    ForceMergeGlobal,
     Reindex,
     IndexRoot,
     IndexMapping,
@@ -62,6 +70,7 @@ enum RouteId {
     IndexUpdateById,
     IndexBulk,
     IndexRefresh,
+    IndexForceMerge,
     IndexSearch,
     IndexMSearch,
     IndexMGet,
@@ -69,17 +78,76 @@ enum RouteId {
     IndexDeleteByQuery,
 }
 
+impl RouteId {
+    #[inline]
+    fn metric_route(self) -> MetricRoute {
+        match self {
+            RouteId::Metrics => MetricRoute::Metrics,
+            RouteId::SearchGlobal
+            | RouteId::IndexSearch
+            | RouteId::MSearchGlobal
+            | RouteId::IndexMSearch
+            | RouteId::CountGlobal
+            | RouteId::IndexCount => MetricRoute::Search,
+            RouteId::BulkGlobal | RouteId::IndexBulk => MetricRoute::Bulk,
+            RouteId::IndexDocAuto
+            | RouteId::IndexDocById
+            | RouteId::IndexDocSource
+            | RouteId::IndexCreateById
+            | RouteId::IndexUpdateById
+            | RouteId::MGetGlobal
+            | RouteId::IndexMGet => MetricRoute::Doc,
+            RouteId::IndexRoot
+            | RouteId::IndexRefresh
+            | RouteId::RefreshGlobal
+            | RouteId::IndexForceMerge
+            | RouteId::ForceMergeGlobal
+            | RouteId::IndexMapping
+            | RouteId::IndexMappingDoc
+            | RouteId::IndexSettings
+            | RouteId::IndexAliasAll
+            | RouteId::IndexAliasByName
+            | RouteId::IndexDeleteByQuery
+            | RouteId::Reindex => MetricRoute::Index,
+            RouteId::Root
+            | RouteId::Nodes
+            | RouteId::ClusterHealth
+            | RouteId::ClusterHealthIndex
+            | RouteId::ClusterSettings
+            | RouteId::ClusterState
+            | RouteId::ClusterStats
+            | RouteId::CatRoot
+            | RouteId::CatIndices
+            | RouteId::CatIndicesPattern
+            | RouteId::CatTemplates
+            | RouteId::CatTemplatesName
+            | RouteId::CatAliases
+            | RouteId::CatAliasesName
+            | RouteId::CatHealth => MetricRoute::Cluster,
+            _ => MetricRoute::Other,
+        }
+    }
+}
+
 /// Pre-compiled radix-tree API router (zero-allocation path matching via `matchit`).
 pub struct ApiRouter {
     engine: Arc<Engine>,
     routes: RadixRouter<RouteId>,
+    auth: AuthConfig,
+    metrics: MetricsRegistry,
 }
 
 impl ApiRouter {
     pub fn new(engine: Arc<Engine>) -> Arc<Self> {
+        Self::with_auth(engine, AuthConfig::default())
+    }
+
+    pub fn with_auth(engine: Arc<Engine>, auth: AuthConfig) -> Arc<Self> {
         let mut r = RadixRouter::new();
         let entries: &[(&str, RouteId)] = &[
             ("/", RouteId::Root),
+            ("/_metrics", RouteId::Metrics),
+            ("/metrics", RouteId::Metrics),
             ("/_nodes", RouteId::Nodes),
             ("/_nodes/*rest", RouteId::Nodes),
             ("/_cluster/health", RouteId::ClusterHealth),
@@ -112,6 +180,7 @@ impl ApiRouter {
             ("/_search", RouteId::SearchGlobal),
             ("/_count", RouteId::CountGlobal),
             ("/_refresh", RouteId::RefreshGlobal),
+            ("/_forcemerge", RouteId::ForceMergeGlobal),
             ("/_reindex", RouteId::Reindex),
             ("/:index", RouteId::IndexRoot),
             ("/:index/_mapping", RouteId::IndexMapping),
@@ -127,6 +196,7 @@ impl ApiRouter {
             ("/:index/_update/:id", RouteId::IndexUpdateById),
             ("/:index/_bulk", RouteId::IndexBulk),
             ("/:index/_refresh", RouteId::IndexRefresh),
+            ("/:index/_forcemerge", RouteId::IndexForceMerge),
             ("/:index/_search", RouteId::IndexSearch),
             ("/:index/_msearch", RouteId::IndexMSearch),
             ("/:index/_mget", RouteId::IndexMGet),
@@ -139,16 +209,44 @@ impl ApiRouter {
                 .unwrap_or_else(|e| panic!("failed to register route {path}: {e}"));
         }
 
-        Arc::new(Self { engine, routes: r })
+        Arc::new(Self {
+            engine,
+            routes: r,
+            auth,
+            metrics: MetricsRegistry::new(),
+        })
     }
 
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
     }
 
-    /// Dispatches a parsed HTTP request synchronously through the radix tree and handlers.
+    pub fn auth(&self) -> &AuthConfig {
+        &self.auth
+    }
+
+    pub fn metrics(&self) -> &MetricsRegistry {
+        &self.metrics
+    }
+
+    /// Dispatches a parsed HTTP request synchronously (without auth headers).
     #[inline]
     pub fn dispatch(&self, method: Method, target: &str, body: &[u8]) -> ApiResponse {
+        self.dispatch_with_headers(method, target, body, RequestHeaders::default())
+    }
+
+    /// Dispatches a parsed HTTP request synchronously through auth, metrics, radix tree, and handlers.
+    #[inline]
+    pub fn dispatch_with_headers(
+        &self,
+        method: Method,
+        target: &str,
+        body: &[u8],
+        headers: RequestHeaders<'_>,
+    ) -> ApiResponse {
+        let start = Instant::now();
+        self.metrics.inc_inflight();
+
         let (raw_path, query) = match memchr::memchr(b'?', target.as_bytes()) {
             Some(pos) => (&target[..pos], Some(&target[pos + 1..])),
             None => (target, None),
@@ -163,11 +261,31 @@ impl ApiRouter {
 
         let pretty = !query.is_some_and(|q| q.split('&').any(|kv| kv == "pretty=false"));
 
+        let is_metrics_path = path == "/_metrics" || path == "/metrics";
+        if self.auth.is_enabled()
+            && !self
+                .auth
+                .authorize(headers.authorization, headers.x_api_key, is_metrics_path)
+        {
+            let resp = ApiResponse::unauthorized(pretty);
+            self.metrics.dec_inflight();
+            self.metrics.record(
+                if is_metrics_path {
+                    MetricRoute::Metrics
+                } else {
+                    MetricRoute::Other
+                },
+                resp.status,
+                start.elapsed(),
+            );
+            return resp;
+        }
+
         let matched = match self.routes.at(path) {
             Ok(m) => m,
             Err(_) => {
                 warn!(%method, uri = target, status = 404, "no route matched");
-                return ApiResponse::json(
+                let resp = ApiResponse::json(
                     StatusCode::NOT_FOUND,
                     &serde_json::json!({
                         "error": format!("no handler found for uri [{path}] and method [{method}]"),
@@ -175,10 +293,15 @@ impl ApiRouter {
                     }),
                     pretty,
                 );
+                self.metrics.dec_inflight();
+                self.metrics
+                    .record(MetricRoute::Other, resp.status, start.elapsed());
+                return resp;
             }
         };
 
         let route_id = *matched.value;
+        let metric_route = route_id.metric_route();
         let mut params = Vec::with_capacity(2);
         for (k, v) in matched.params.iter() {
             params.push((k, percent_decode(v)));
@@ -196,6 +319,9 @@ impl ApiRouter {
 
         let result: EngineResult<ApiResponse> = match (route_id, method.as_str()) {
             (RouteId::Root, "GET" | "HEAD") => handlers::root_info(&req),
+            (RouteId::Metrics, "GET" | "HEAD") => Ok(ApiResponse::prometheus(
+                self.metrics.render_prometheus(&self.engine),
+            )),
             (RouteId::Nodes, "GET") => kibana::get_nodes(&req),
             (RouteId::ClusterHealth | RouteId::ClusterHealthIndex, "GET") => {
                 kibana::cluster_health(&req)
@@ -255,6 +381,7 @@ impl ApiRouter {
                 kibana::count_handler(&req)
             }
             (RouteId::RefreshGlobal, "POST" | "GET") => kibana::refresh_all(&req),
+            (RouteId::ForceMergeGlobal, "POST") => handlers::force_merge_all(&req),
             (RouteId::Reindex, "POST") => kibana::reindex_handler(&req),
             (RouteId::IndexRoot, "PUT") => handlers::create_index(&req),
             (RouteId::IndexRoot, "DELETE") => handlers::delete_index(&req),
@@ -270,6 +397,7 @@ impl ApiRouter {
             (RouteId::IndexUpdateById, "POST") => handlers::update_doc_with_id(&req),
             (RouteId::IndexBulk, "POST" | "PUT") => handlers::bulk_index(&req),
             (RouteId::IndexRefresh, "POST" | "GET") => handlers::refresh_index(&req),
+            (RouteId::IndexForceMerge, "POST") => handlers::force_merge_index(&req),
             (RouteId::IndexSearch, "POST" | "GET") => handlers::search_index(&req),
             (RouteId::IndexDeleteByQuery, "POST") => kibana::delete_by_query(&req),
             _ => Ok(ApiResponse::json(
@@ -286,6 +414,10 @@ impl ApiRouter {
             Ok(r) => r,
             Err(err) => ApiResponse::from_error(&err, pretty),
         };
+
+        self.metrics.dec_inflight();
+        self.metrics
+            .record(metric_route, resp.status, start.elapsed());
 
         if resp.status.is_client_error() || resp.status.is_server_error() {
             warn!(%method, uri = target, status = resp.status.as_u16(), "request returned error status");

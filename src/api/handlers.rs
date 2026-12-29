@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -5,7 +7,11 @@ use uuid::Uuid;
 
 use crate::api::bulk::execute_bulk;
 use crate::api::http::{ApiRequest, ApiResponse};
-use crate::api::kibana::{convert_total_hits_to_int, execute_pattern_search};
+use crate::api::kibana::convert_total_hits_to_int;
+use crate::dsl::{
+    empty_search_response, execute_multi_search, execute_search_compact_json, parse_search_request,
+};
+use crate::engine::cache::QueryCache;
 use crate::engine::ConcurrencyCheck;
 use crate::error::{EngineError, EngineResult};
 use crate::models::{
@@ -268,7 +274,7 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     };
 
     match found {
-        Some((src, meta)) => Ok(req.json_status(
+        Some((src_opt, meta)) => Ok(req.json_status(
             StatusCode::OK,
             &GetDocResponse {
                 _index: concrete_name,
@@ -278,7 +284,7 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
                 _seq_no: Some(meta.seq_no),
                 _primary_term: Some(meta.primary_term),
                 found: true,
-                _source: Some(src),
+                _source: src_opt,
             },
         )),
         None => Ok(req.json_status(
@@ -377,6 +383,54 @@ pub fn refresh_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     }))
 }
 
+fn parse_max_num_segments(req: &ApiRequest<'_>) -> EngineResult<usize> {
+    match req.query_param("max_num_segments") {
+        None => Ok(1),
+        Some(raw) => {
+            let n = raw.parse::<usize>().map_err(|_| {
+                EngineError::IllegalArgument(format!(
+                    "invalid max_num_segments [{raw}]; expected positive integer"
+                ))
+            })?;
+            if n == 0 {
+                return Err(EngineError::IllegalArgument(
+                    "max_num_segments must be >= 1".to_string(),
+                ));
+            }
+            Ok(n)
+        }
+    }
+}
+
+/// `POST /{index}/_forcemerge`
+pub fn force_merge_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let index = req.param("index").unwrap_or_default();
+    let max_segments = parse_max_num_segments(req)?;
+    let merged = req.engine.force_merge_index(index, max_segments)?.max(1);
+    Ok(req.json_ok(&RefreshResponse {
+        _shards: ShardsInfo {
+            total: merged,
+            successful: merged,
+            skipped: 0,
+            failed: 0,
+        },
+    }))
+}
+
+/// `POST /_forcemerge`
+pub fn force_merge_all(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    let max_segments = parse_max_num_segments(req)?;
+    let merged = req.engine.force_merge_all(max_segments)?;
+    Ok(req.json_ok(&RefreshResponse {
+        _shards: ShardsInfo {
+            total: merged,
+            successful: merged,
+            skipped: 0,
+            failed: 0,
+        },
+    }))
+}
+
 /// `POST /{index}/_bulk`
 pub fn bulk_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
@@ -395,20 +449,121 @@ pub fn bulk_global(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 /// `POST /{index}/_search` and `GET /{index}/_search`
 pub fn search_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
+    execute_cached_search_response(req, index)
+}
+
+/// Unified search executor with:
+/// 1. Segment-generation-aware query cache (sub-millisecond hits on unchanged readers)
+/// 2. Zero-`Value` direct JSON serialization (`execute_search_compact_json`) for single-index
+///    compact searches (`?pretty=false`), splicing raw stored `_source` verbatim.
+pub fn execute_cached_search_response(
+    req: &ApiRequest<'_>,
+    pattern: &str,
+) -> EngineResult<ApiResponse> {
+    let total_as_int = req.query_param("rest_total_hits_as_int").as_deref() == Some("true");
+    let flags: u8 = (u8::from(req.pretty)) | (u8::from(total_as_int) << 1);
+
+    let matched_indices = req.engine.resolve_indices(pattern)?;
+    let mut runtimes = Vec::with_capacity(matched_indices.len());
+    let mut generations: Vec<(String, u64)> = Vec::with_capacity(matched_indices.len());
+    for idx in &matched_indices {
+        if let Some(rt) = idx.runtime_if_ready()? {
+            generations.push((rt.name.clone(), rt.reader_generation()));
+            runtimes.push(rt);
+        }
+    }
+
+    let cache = &req.engine.query_cache;
+    let can_cache = !runtimes.is_empty() && cache.is_cacheable(req.body);
+    let cache_hash = if can_cache {
+        let h = QueryCache::compute_key_hash(pattern, &generations, req.body, flags);
+        if let Some(cached) = cache.get(h, pattern, &generations, req.body, flags) {
+            return Ok(ApiResponse::raw_json(StatusCode::OK, (*cached).clone()));
+        }
+        Some(h)
+    } else {
+        None
+    };
+
     let body_val: Option<Value> = if req.body.is_empty() || simd::is_all_ascii_whitespace(req.body)
     {
         None
     } else {
         Some(simd::parse_json_value(req.body)?)
     };
+    let parsed_req = parse_search_request(body_val.as_ref())?;
 
-    let resp = execute_pattern_search(req.engine, index, body_val.as_ref())?;
-    if req.query_param("rest_total_hits_as_int").as_deref() == Some("true") {
-        let mut json_val =
-            serde_json::to_value(resp).map_err(|e| EngineError::Internal(e.to_string()))?;
-        convert_total_hits_to_int(&mut json_val);
-        Ok(req.json_ok(&json_val))
-    } else {
-        Ok(req.json_ok(&resp))
+    if matched_indices.is_empty() {
+        let empty = crate::models::SearchResponse {
+            took: 0,
+            timed_out: false,
+            _shards: ShardsInfo {
+                total: 0,
+                successful: 0,
+                skipped: 0,
+                failed: 0,
+            },
+            hits: crate::models::HitsEnvelope {
+                total: crate::models::TotalHits {
+                    value: 0,
+                    relation: "eq".to_string(),
+                },
+                max_score: None,
+                hits: Vec::new(),
+            },
+            aggregations: None,
+        };
+        return Ok(req.json_ok(&empty));
     }
+
+    if runtimes.is_empty() {
+        let resp = empty_search_response(&parsed_req)?;
+        return Ok(req.json_ok(&resp));
+    }
+
+    // Fast path: single-index compact JSON directly into Vec<u8> (zero intermediate Value trees!)
+    let bytes: Vec<u8> = if runtimes.len() == 1 && !req.pretty {
+        execute_search_compact_json(&runtimes[0], &parsed_req, total_as_int)?
+    } else {
+        let resp = execute_multi_search(&runtimes, &parsed_req)?;
+        if total_as_int {
+            let mut json_val =
+                serde_json::to_value(resp).map_err(|e| EngineError::Internal(e.to_string()))?;
+            convert_total_hits_to_int(&mut json_val);
+            let mut out = if req.pretty {
+                serde_json::to_vec_pretty(&json_val)
+            } else {
+                serde_json::to_vec(&json_val)
+            }
+            .map_err(|e| EngineError::Internal(e.to_string()))?;
+            if req.pretty {
+                out.push(b'\n');
+            }
+            out
+        } else {
+            let mut out = if req.pretty {
+                serde_json::to_vec_pretty(&resp)
+            } else {
+                serde_json::to_vec(&resp)
+            }
+            .map_err(|e| EngineError::Internal(e.to_string()))?;
+            if req.pretty {
+                out.push(b'\n');
+            }
+            out
+        }
+    };
+
+    if let Some(h) = cache_hash {
+        cache.insert(
+            h,
+            pattern.to_string(),
+            generations,
+            req.body.to_vec(),
+            flags,
+            Arc::new(bytes.clone()),
+        );
+    }
+
+    Ok(ApiResponse::raw_json(StatusCode::OK, bytes))
 }

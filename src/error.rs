@@ -33,6 +33,9 @@ pub enum EngineError {
     #[error("{0}")]
     DocumentMissing(String),
 
+    #[error("{0}")]
+    Unauthorized(String),
+
     #[error("internal engine error: {0}")]
     Internal(String),
 }
@@ -61,6 +64,7 @@ impl EngineError {
             | EngineError::QueryParsing(_)
             | EngineError::IllegalArgument(_) => StatusCode::BAD_REQUEST,
             EngineError::VersionConflict(_) => StatusCode::CONFLICT,
+            EngineError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             EngineError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -76,6 +80,7 @@ impl EngineError {
             EngineError::QueryParsing(_) => "parsing_exception",
             EngineError::IllegalArgument(_) => "illegal_argument_exception",
             EngineError::VersionConflict(_) => "version_conflict_engine_exception",
+            EngineError::Unauthorized(_) => "security_exception",
             EngineError::Internal(_) => "internal_server_error",
         }
     }

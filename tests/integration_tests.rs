@@ -897,3 +897,421 @@ fn test_kibana_oss_compatibility_and_pretty_json() {
     let compact_str = String::from_utf8(compact_resp.body).unwrap();
     assert!(!compact_str.contains('\n'));
 }
+
+#[test]
+fn test_source_disabled_index() {
+    let app = test_app();
+
+    let mapping = json!({
+        "mappings": {
+            "_source": { "enabled": false },
+            "properties": {
+                "title": { "type": "text" },
+                "category": { "type": "keyword" },
+                "price": { "type": "double" }
+            }
+        }
+    });
+    let (s, _) = send_json(&app, Method::PUT, "/nosrc", Some(mapping));
+    assert_eq!(s, StatusCode::OK);
+
+    // Mapping reflection reports `_source.enabled = false`
+    let (s, m) = send_json(&app, Method::GET, "/nosrc/_mapping", None);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m["nosrc"]["mappings"]["_source"]["enabled"], false);
+
+    // Ingest via single PUT + bulk
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/nosrc/_doc/1?refresh=true",
+        Some(json!({ "title": "Fast Rust Search", "category": "books", "price": 40.0 })),
+    );
+    assert_eq!(s, StatusCode::CREATED);
+
+    let ndjson = concat!(
+        r#"{"index":{"_id":"2"}}"#, "\n",
+        r#"{"title":"Rust Engine Design","category":"books","price":60.0}"#, "\n",
+        r#"{"index":{"_id":"3"}}"#, "\n",
+        r#"{"title":"Keyboard","category":"hardware","price":120.0}"#, "\n"
+    );
+    let (s, bulk_res) = send_ndjson(&app, "/nosrc/_bulk", ndjson);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(bulk_res["errors"], false);
+
+    // GET _doc finds doc, omits `_source`
+    let (s, doc1) = send_json(&app, Method::GET, "/nosrc/_doc/1", None);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(doc1["found"], true);
+    assert!(doc1.get("_source").is_none());
+
+    // HEAD _doc returns 200
+    let head = app.dispatch(Method::HEAD, "/nosrc/_doc/1", &[]);
+    assert_eq!(head.status, StatusCode::OK);
+
+    // Partial update is rejected cleanly when `_source` is disabled
+    let (s, upd_err) = send_json(
+        &app,
+        Method::POST,
+        "/nosrc/_update/1",
+        Some(json!({ "doc": { "price": 50.0 } })),
+    );
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(upd_err["error"]["type"], "illegal_argument_exception");
+
+    // Search + sort + aggs work on compact (zero-Value) and pretty paths without `_source`
+    for uri in ["/nosrc/_search?pretty=false", "/nosrc/_search"] {
+        let (s, sr) = send_json(
+            &app,
+            Method::POST,
+            uri,
+            Some(json!({
+                "query": { "match": { "title": "rust" } },
+                "sort": [{ "price": "desc" }],
+                "aggs": {
+                    "avg_price": { "avg": { "field": "price" } }
+                }
+            })),
+        );
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(sr["hits"]["total"]["value"], 2);
+        let hits = sr["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits[0]["_id"], "2");
+        assert_eq!(hits[1]["_id"], "1");
+        assert!(hits[0].get("_source").is_none());
+        assert_eq!(sr["aggregations"]["avg_price"]["value"], 50.0);
+    }
+}
+
+#[test]
+fn test_forcemerge_compacts_segments() {
+    let app = test_app();
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/segs",
+        Some(json!({
+            "mappings": {
+                "properties": {
+                    "v": { "type": "long" }
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+
+    // Commit 4 separate batches so Tantivy creates multiple segments
+    for batch in 0..4 {
+        let mut ndjson = String::new();
+        for i in 0..10 {
+            let id = batch * 10 + i;
+            ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"v\":{id}}}\n"));
+        }
+        let (st, res) = send_ndjson(&app, "/segs/_bulk", &ndjson);
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res["errors"], false);
+    }
+
+    let rt = app
+        .engine()
+        .get_index("segs")
+        .unwrap()
+        .runtime_if_ready()
+        .unwrap()
+        .unwrap();
+    assert!(rt.num_segments() >= 2, "expected multiple segments before forcemerge");
+
+    // Invalid max_num_segments=0 -> 400
+    let (s, err) = send_json(&app, Method::POST, "/segs/_forcemerge?max_num_segments=0", None);
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["type"], "illegal_argument_exception");
+
+    // Force merge down to 1 segment
+    let (s, fm) = send_json(&app, Method::POST, "/segs/_forcemerge?max_num_segments=1", None);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(fm["_shards"]["successful"], 1);
+    assert_eq!(rt.num_segments(), 1);
+    assert_eq!(rt.num_docs(), 40);
+
+    // Global /_forcemerge also succeeds
+    let (s, fm_all) = send_json(&app, Method::POST, "/_forcemerge", None);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(fm_all["_shards"]["successful"], 1);
+}
+
+#[test]
+fn test_query_cache_invalidation_and_fast_json_serializer() {
+    let app = test_app();
+    setup_products_index(&app);
+
+    let query_body = json!({
+        "query": {
+            "bool": {
+                "must": [{ "match": { "title": "rust" } }],
+                "filter": [{ "range": { "price": { "gte": 40.0 } } }]
+            }
+        },
+        "sort": [{ "price": "desc" }],
+        "aggs": {
+            "avg_price": { "avg": { "field": "price" } }
+        }
+    });
+
+    // First compact search -> cache miss, zero-Value serializer path
+    let (s1, r1) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(query_body.clone()),
+    );
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(r1["hits"]["total"]["value"], 2);
+    assert_eq!(r1["hits"]["hits"][0]["_id"], "2");
+    assert_eq!(r1["hits"]["hits"][0]["_source"]["title"], "Rust Systems Programming");
+    assert_eq!(r1["hits"]["hits"][0]["sort"][0], 59.0);
+    assert!((r1["aggregations"]["avg_price"]["value"].as_f64().unwrap() - 54.25).abs() < 0.001);
+    assert_eq!(app.engine().query_cache.misses(), 1);
+    assert_eq!(app.engine().query_cache.hits(), 0);
+
+    // Second identical search -> cache hit!
+    let (s2, r2) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(query_body.clone()),
+    );
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(r2["hits"]["total"]["value"], 2);
+    assert_eq!(app.engine().query_cache.hits(), 1);
+
+    // Mutate + refresh -> bumps reader_generation -> immediate invalidation!
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/products/_doc/10?refresh=true",
+        Some(json!({
+            "title": "Rust Async Internals",
+            "category": "books",
+            "tags": ["rust"],
+            "price": 75.0,
+            "stock": 4,
+            "in_stock": true,
+            "created_at": "2025-05-01T00:00:00Z"
+        })),
+    );
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (s3, r3) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(query_body),
+    );
+    assert_eq!(s3, StatusCode::OK);
+    assert_eq!(r3["hits"]["total"]["value"], 3);
+    assert_eq!(r3["hits"]["hits"][0]["_id"], "10");
+    assert_eq!(app.engine().query_cache.misses(), 2);
+
+    // Compact `rest_total_hits_as_int=true` works without serde_json::Value roundtrip
+    let (s4, r4) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false&rest_total_hits_as_int=true",
+        Some(json!({ "size": 1 })),
+    );
+    assert_eq!(s4, StatusCode::OK);
+    assert_eq!(r4["hits"]["total"], 6);
+
+    // Relative date math (`now`) bypasses cache
+    let misses_before = app.engine().query_cache.misses();
+    let hits_before = app.engine().query_cache.hits();
+    let (s5, _) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(json!({ "query": { "range": { "created_at": { "lte": "now" } } } })),
+    );
+    assert_eq!(s5, StatusCode::OK);
+    assert_eq!(app.engine().query_cache.misses(), misses_before);
+    assert_eq!(app.engine().query_cache.hits(), hits_before);
+}
+
+#[test]
+fn test_http_gzip_and_zstd_compression_helpers() {
+    use sam_engine::api::compression::{
+        compress_body, decompress_body, negotiate_accept_encoding, parse_content_encoding,
+        RequestEncoding, ResponseEncoding,
+    };
+    use sam_engine::api::http::ApiResponse;
+
+    assert_eq!(parse_content_encoding("gzip"), RequestEncoding::Gzip);
+    assert_eq!(parse_content_encoding("zstd"), RequestEncoding::Zstd);
+    assert_eq!(parse_content_encoding("identity"), RequestEncoding::Identity);
+    assert_eq!(parse_content_encoding("br"), RequestEncoding::Unsupported);
+
+    assert_eq!(
+        negotiate_accept_encoding("gzip, deflate, zstd"),
+        ResponseEncoding::Zstd
+    );
+    assert_eq!(
+        negotiate_accept_encoding("gzip, zstd;q=0"),
+        ResponseEncoding::Gzip
+    );
+    assert_eq!(
+        negotiate_accept_encoding("gzip;q=0, zstd;q=0"),
+        ResponseEncoding::Identity
+    );
+
+    let payload = br#"{"title":"repeated compressible json payload for search engine tests"} "#
+        .repeat(30);
+
+    // Zstd roundtrip
+    let (enc, zstd_bytes) = compress_body(ResponseEncoding::Zstd, &payload).unwrap();
+    assert_eq!(enc, "zstd");
+    assert!(zstd_bytes.len() < payload.len() / 3);
+    let restored = decompress_body(RequestEncoding::Zstd, &zstd_bytes, 1024 * 1024).unwrap();
+    assert_eq!(restored, payload);
+
+    // Gzip roundtrip
+    let (enc, gz_bytes) = compress_body(ResponseEncoding::Gzip, &payload).unwrap();
+    assert_eq!(enc, "gzip");
+    assert!(gz_bytes.len() < payload.len() / 3);
+    let restored_gz = decompress_body(RequestEncoding::Gzip, &gz_bytes, 1024 * 1024).unwrap();
+    assert_eq!(restored_gz, payload);
+
+    // Decompression bomb cap triggers 413
+    let too_large = decompress_body(RequestEncoding::Gzip, &gz_bytes, 100);
+    assert_eq!(too_large, Err(StatusCode::PAYLOAD_TOO_LARGE));
+
+    // Corrupt compressed bytes trigger 400
+    assert_eq!(
+        decompress_body(RequestEncoding::Zstd, b"not valid zstd", 1024),
+        Err(StatusCode::BAD_REQUEST)
+    );
+
+    // Encoded HTTP/1.1 frame emits content-encoding + vary
+    let mut resp = ApiResponse::raw_json(StatusCode::OK, zstd_bytes);
+    resp.content_encoding = Some("zstd");
+    let wire = resp.encode_http1(true, false);
+    let header_str = String::from_utf8_lossy(&wire[..180]);
+    assert!(header_str.contains("content-encoding: zstd\r\n"));
+    assert!(header_str.contains("vary: accept-encoding\r\n"));
+}
+
+#[test]
+fn test_auth_api_key_and_basic_and_metrics_public() {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+    use sam_engine::api::auth::AuthConfig;
+    use sam_engine::api::http::RequestHeaders;
+
+    let engine = Engine::new_in_memory(EngineConfig {
+        auto_refresh_interval: None,
+        ..EngineConfig::default()
+    });
+    let auth = AuthConfig::with_api_keys(&["key-alpha", "key-beta"]);
+    let app = ApiRouter::with_auth(engine, auth);
+
+    // No credentials -> 401 with WWW-Authenticate
+    let r = app.dispatch(Method::GET, "/", &[]);
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.www_authenticate.is_some());
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(body["error"]["type"], "security_exception");
+
+    // Wrong key -> 401
+    let r = app.dispatch_with_headers(
+        Method::GET,
+        "/",
+        &[],
+        RequestHeaders {
+            authorization: Some("ApiKey wrong-key"),
+            x_api_key: None,
+        },
+    );
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // Valid ApiKey / Bearer / X-API-Key -> 200
+    for hdrs in [
+        RequestHeaders {
+            authorization: Some("ApiKey key-alpha"),
+            x_api_key: None,
+        },
+        RequestHeaders {
+            authorization: Some("Bearer key-beta"),
+            x_api_key: None,
+        },
+        RequestHeaders {
+            authorization: None,
+            x_api_key: Some("key-alpha"),
+        },
+    ] {
+        let ok = app.dispatch_with_headers(Method::GET, "/", &[], hdrs);
+        assert_eq!(ok.status, StatusCode::OK);
+    }
+
+    // Basic auth with public /_metrics
+    let engine2 = Engine::new_in_memory(EngineConfig {
+        auto_refresh_interval: None,
+        ..EngineConfig::default()
+    });
+    let basic_auth = AuthConfig::with_basic_auth(&["admin:s3cr3t"]).with_metrics_public(true);
+    let app2 = ApiRouter::with_auth(engine2, basic_auth);
+
+    assert_eq!(
+        app2.dispatch(Method::GET, "/", &[]).status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app2.dispatch(Method::GET, "/_metrics", &[]).status,
+        StatusCode::OK
+    );
+
+    let basic_hdr = format!("Basic {}", BASE64.encode("admin:s3cr3t"));
+    let ok = app2.dispatch_with_headers(
+        Method::GET,
+        "/",
+        &[],
+        RequestHeaders {
+            authorization: Some(&basic_hdr),
+            x_api_key: None,
+        },
+    );
+    assert_eq!(ok.status, StatusCode::OK);
+}
+
+#[test]
+fn test_prometheus_metrics_endpoint() {
+    let app = test_app();
+    setup_products_index(&app);
+
+    let (s, _) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(json!({ "query": { "match_all": {} } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(json!({ "query": { "match_all": {} } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+
+    let resp = app.dispatch(Method::GET, "/_metrics", &[]);
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.content_type, "text/plain; version=0.0.4; charset=utf-8");
+
+    let text = String::from_utf8(resp.body).unwrap();
+    assert!(text.contains("sam_process_uptime_seconds "));
+    assert!(text.contains("sam_process_resident_memory_bytes "));
+    assert!(text.contains("sam_http_requests_total{route=\"search\",status=\"2xx\"} 2"));
+    assert!(text.contains("sam_http_request_duration_seconds_bucket{le=\"+Inf\"}"));
+    assert!(text.contains("sam_query_cache_hits_total 1"));
+    assert!(text.contains("sam_query_cache_misses_total 1"));
+    assert!(text.contains("sam_indices_total 1"));
+    assert!(text.contains("sam_index_docs_total{index=\"products\"} 5"));
+    assert!(text.contains("sam_index_segments_total{index=\"products\"} "));
+}

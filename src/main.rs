@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
 
+use sam_engine::api::auth::AuthConfig;
 use sam_engine::api::server::run_multicore_server;
 use sam_engine::api::ApiRouter;
 use sam_engine::engine::{Engine, EngineConfig};
@@ -39,6 +40,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(15_000_000);
 
+    let query_cache_max_entries = env::var("SAM_QUERY_CACHE_MAX_ENTRIES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1024);
+
     let workers = env::var("SAM_WORKERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -53,10 +59,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cluster_name: env::var("SAM_CLUSTER_NAME").unwrap_or_else(|_| "sam-cluster".to_string()),
         writer_memory_bytes,
         auto_refresh_interval: refresh_interval,
+        query_cache_max_entries,
     };
 
+    let auth = AuthConfig::from_env();
     let engine = Engine::new_in_memory(config);
-    let router = ApiRouter::new(engine);
+    let router = ApiRouter::with_auth(engine, auth);
 
     run_multicore_server(bind_addr, router, workers)?;
     Ok(())

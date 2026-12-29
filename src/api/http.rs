@@ -61,11 +61,20 @@ impl<'a> ApiRequest<'a> {
     }
 }
 
+/// Minimal HTTP headers extracted by the server and passed to the router for auth.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RequestHeaders<'a> {
+    pub authorization: Option<&'a str>,
+    pub x_api_key: Option<&'a str>,
+}
+
 /// Minimal HTTP/1.1 response ready to serialize directly into a socket write buffer.
 #[derive(Debug)]
 pub struct ApiResponse {
     pub status: StatusCode,
     pub content_type: &'static str,
+    pub content_encoding: Option<&'static str>,
+    pub www_authenticate: Option<&'static str>,
     pub body: Vec<u8>,
 }
 
@@ -83,6 +92,19 @@ impl ApiResponse {
         Self {
             status,
             content_type: "application/json",
+            content_encoding: None,
+            www_authenticate: None,
+            body,
+        }
+    }
+
+    #[inline]
+    pub fn raw_json(status: StatusCode, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            content_encoding: None,
+            www_authenticate: None,
             body,
         }
     }
@@ -92,6 +114,19 @@ impl ApiResponse {
         Self {
             status,
             content_type: "text/plain; charset=UTF-8",
+            content_encoding: None,
+            www_authenticate: None,
+            body: text.into_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn prometheus(text: String) -> Self {
+        Self {
+            status: StatusCode::OK,
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            content_encoding: None,
+            www_authenticate: None,
             body: text.into_bytes(),
         }
     }
@@ -101,6 +136,8 @@ impl ApiResponse {
         Self {
             status,
             content_type: "application/json",
+            content_encoding: None,
+            www_authenticate: None,
             body: Vec::new(),
         }
     }
@@ -108,6 +145,16 @@ impl ApiResponse {
     #[inline]
     pub fn from_error(err: &EngineError, pretty: bool) -> Self {
         Self::json(err.status_code(), &err.to_error_response(), pretty)
+    }
+
+    #[inline]
+    pub fn unauthorized(pretty: bool) -> Self {
+        let mut resp = Self::from_error(
+            &EngineError::Unauthorized("missing or invalid authentication credentials".to_string()),
+            pretty,
+        );
+        resp.www_authenticate = Some("Basic realm=\"sam_engine\", ApiKey");
+        resp
     }
 
     /// Writes a complete HTTP/1.1 response into a reusable caller-owned buffer (zero alloc on
@@ -118,7 +165,7 @@ impl ApiResponse {
         let reason = self.status.canonical_reason().unwrap_or("OK");
         let body_len = self.body.len();
         let conn = if keep_alive { "keep-alive" } else { "close" };
-        let needed = 160 + if is_head { 0 } else { body_len };
+        let needed = 256 + if is_head { 0 } else { body_len };
         if out.capacity() < needed {
             out.reserve(needed - out.capacity());
         }
@@ -126,12 +173,21 @@ impl ApiResponse {
         use std::io::Write;
         let _ = write!(
             out,
-            "HTTP/1.1 {} {}\r\ncontent-type: {}\r\nx-elastic-product: Elasticsearch\r\ncontent-length: {}\r\nconnection: {}\r\n\r\n",
+            "HTTP/1.1 {} {}\r\ncontent-type: {}\r\nx-elastic-product: Elasticsearch\r\n",
             self.status.as_u16(),
             reason,
             self.content_type,
-            body_len,
-            conn
+        );
+        if let Some(enc) = self.content_encoding {
+            let _ = write!(out, "content-encoding: {}\r\nvary: accept-encoding\r\n", enc);
+        }
+        if let Some(www) = self.www_authenticate {
+            let _ = write!(out, "www-authenticate: {}\r\n", www);
+        }
+        let _ = write!(
+            out,
+            "content-length: {}\r\nconnection: {}\r\n\r\n",
+            body_len, conn
         );
         if !is_head && !self.body.is_empty() {
             out.extend_from_slice(&self.body);

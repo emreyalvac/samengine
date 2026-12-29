@@ -124,6 +124,10 @@ pub struct FieldMapping {
 #[derive(Debug, Clone)]
 pub struct IndexMapping {
     pub dynamic: DynamicMode,
+    /// Whether raw `_source` JSON is stored in Tantivy (`_source.enabled`, default `true`).
+    /// Setting `"_source": { "enabled": false }` skips storing raw JSON documents, cutting RAM
+    /// usage dramatically for search/aggregation-only indices.
+    pub source_enabled: bool,
     /// All indexed field definitions keyed by full dotted name (including multi-fields).
     pub fields: BTreeMap<String, FieldType>,
     /// Primary fields and their attached multi-fields for document ingestion.
@@ -142,6 +146,7 @@ impl IndexMapping {
             return Ok(None);
         };
         let dynamic = DynamicMode::from_es_value(spec.dynamic.as_ref())?;
+        let source_enabled = spec._source.as_ref().map(|s| s.enabled).unwrap_or(true);
         let Some(props) = spec.properties.as_ref() else {
             return Ok(None);
         };
@@ -156,6 +161,7 @@ impl IndexMapping {
 
         Ok(Some(Self {
             dynamic,
+            source_enabled,
             fields,
             primary_fields,
             flexible_prefixes,
@@ -167,9 +173,19 @@ impl IndexMapping {
         DynamicMode::from_es_value(spec.and_then(|s| s.dynamic.as_ref()))
     }
 
+    pub fn source_enabled_from_spec(spec: Option<&MappingsSpec>) -> bool {
+        spec.and_then(|s| s._source.as_ref())
+            .map(|s| s.enabled)
+            .unwrap_or(true)
+    }
+
     /// Infer an immutable mapping from the first indexed JSON document when an index was created
     /// without explicit `mappings.properties`.
-    pub fn infer_from_document(doc: &Value, dynamic: DynamicMode) -> EngineResult<Self> {
+    pub fn infer_from_document(
+        doc: &Value,
+        dynamic: DynamicMode,
+        source_enabled: bool,
+    ) -> EngineResult<Self> {
         let obj = doc.as_object().ok_or_else(|| {
             EngineError::MapperParsing("document body must be a JSON object".to_string())
         })?;
@@ -180,6 +196,7 @@ impl IndexMapping {
 
         Ok(Self {
             dynamic,
+            source_enabled,
             fields,
             primary_fields,
             flexible_prefixes: Vec::new(),
@@ -198,7 +215,11 @@ impl IndexMapping {
     pub fn build_tantivy_schema(&self) -> (Schema, SchemaFields) {
         let mut builder = SchemaBuilder::new();
         let id_field = builder.add_text_field(INTERNAL_ID_FIELD, STRING | STORED);
-        let source_field = builder.add_text_field(INTERNAL_SOURCE_FIELD, STORED);
+        let source_field = if self.source_enabled {
+            Some(builder.add_text_field(INTERNAL_SOURCE_FIELD, STORED))
+        } else {
+            None
+        };
         let field_names_field = builder.add_text_field(INTERNAL_FIELD_NAMES, STRING);
 
         let mut field_handles = BTreeMap::new();
@@ -265,6 +286,9 @@ impl IndexMapping {
         }
         if self.dynamic == DynamicMode::Strict {
             root.insert("dynamic".to_string(), Value::String("strict".to_string()));
+        }
+        if !self.source_enabled {
+            root.insert("_source".to_string(), json!({ "enabled": false }));
         }
         root.insert("properties".to_string(), Value::Object(props_root));
         Value::Object(root)
@@ -333,7 +357,7 @@ fn insert_nested_property(root: &mut Map<String, Value>, dotted_path: &str, leaf
 #[derive(Debug, Clone)]
 pub struct SchemaFields {
     pub id_field: Field,
-    pub source_field: Field,
+    pub source_field: Option<Field>,
     pub field_names_field: Field,
     pub fields: BTreeMap<String, Field>,
 }
@@ -559,7 +583,9 @@ pub fn json_to_tantivy_doc(
 
     let mut doc = TantivyDocument::new();
     doc.add_text(handles.id_field, id);
-    doc.add_text(handles.source_field, raw_source);
+    if let Some(sf) = handles.source_field {
+        doc.add_text(sf, raw_source);
+    }
 
     let mut path_buf = String::with_capacity(64);
     let mut unknown_fields: Vec<String> = Vec::new();
@@ -704,7 +730,9 @@ pub fn raw_json_bytes_to_tantivy_doc(
 
     let mut doc = TantivyDocument::new();
     doc.add_text(handles.id_field, id);
-    doc.add_text(handles.source_field, raw_str);
+    if let Some(sf) = handles.source_field {
+        doc.add_text(sf, raw_str);
+    }
 
     let mut path_buf = String::with_capacity(64);
     visit_borrowed_object(obj.as_ref(), &mut path_buf, mapping, handles, &mut doc)?;

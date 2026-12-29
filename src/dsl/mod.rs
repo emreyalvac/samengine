@@ -482,14 +482,24 @@ pub fn execute_search(
             .unwrap_or_default()
             .to_string();
 
-        let raw_source = retrieved
-            .get_first(runtime.handles.source_field)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| EngineError::Internal(format!("missing _source for doc [{id}]")))?;
-        let parsed_source: Value = crate::simd::parse_json_str(raw_source)?;
-
-        let fields_out = build_docvalue_fields(&parsed_source, &req.docvalue_fields);
-        let source_opt = req.source_filter.apply(parsed_source);
+        let (source_opt, fields_out) = if let Some(sf) = runtime.handles.source_field {
+            if matches!(req.source_filter, SourceFilter::None) && req.docvalue_fields.is_empty() {
+                (None, None)
+            } else {
+                let raw_source = retrieved
+                    .get_first(sf)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        EngineError::Internal(format!("missing _source for doc [{id}]"))
+                    })?;
+                let parsed_source: Value = crate::simd::parse_json_str(raw_source)?;
+                let fields = build_docvalue_fields(&parsed_source, &req.docvalue_fields);
+                let src = req.source_filter.apply(parsed_source);
+                (src, fields)
+            }
+        } else {
+            (None, None)
+        };
 
         let meta = if req.include_version || req.include_seq_no {
             runtime.doc_meta(&id)
@@ -708,4 +718,356 @@ pub fn empty_search_response(req: &ParsedSearchRequest) -> EngineResult<SearchRe
         },
         aggregations: None,
     })
+}
+
+#[derive(Debug)]
+enum FastSortVal {
+    F64(f64),
+    I64(i64),
+    Bool(bool),
+    Multi(Vec<Value>),
+}
+
+/// Zero-`Value` direct JSON search serializer for single-index compact responses.
+///
+/// Writes the entire Elasticsearch `_search` JSON payload straight into a pre-sized `Vec<u8>`:
+/// - Formats integers via `itoa` and floats via `ryu` directly into the byte buffer.
+/// - When `_source` projection is `All` and `docvalue_fields` is empty, splices Tantivy's stored
+///   raw JSON bytes verbatim into `"_source":...` with ZERO JSON parsing or `serde_json::Value`
+///   allocations.
+/// - Streams Tantivy `AggregationResults` directly into `&mut out` via `serde_json::to_writer`
+///   without building an intermediate `serde_json::Value` tree.
+pub fn execute_search_compact_json(
+    runtime: &IndexRuntime,
+    req: &ParsedSearchRequest,
+    rest_total_hits_as_int: bool,
+) -> EngineResult<Vec<u8>> {
+    let start = Instant::now();
+    let tantivy_query = build_tantivy_query(&req.query, runtime)?;
+    let sort_clauses = parse_sort(req.sort_raw.as_ref(), runtime)?;
+    let aggs_req = match req.aggs_raw.as_ref() {
+        Some(raw) => Some(parse_and_validate_aggs(raw, runtime)?),
+        None => None,
+    };
+
+    let searcher = runtime.searcher();
+
+    let is_default_score_sort = sort_clauses.is_empty()
+        || (sort_clauses.len() == 1
+            && matches!(sort_clauses[0].target, SortTarget::Score)
+            && sort_clauses[0].order == SortOrder::Desc);
+
+    let (total_hits, collected_hits, agg_res_opt): (
+        usize,
+        Vec<(DocAddress, Option<Score>, Option<FastSortVal>)>,
+        Option<tantivy::aggregation::agg_result::AggregationResults>,
+    ) = if req.size == 0 {
+        if let Some(aggs) = aggs_req {
+            let agg_collector = AggregationCollector::from_aggs(aggs, Default::default());
+            let (count, agg_res) = searcher.search(&tantivy_query, &(Count, agg_collector))?;
+            (count, Vec::new(), Some(agg_res))
+        } else {
+            let count = searcher.search(&tantivy_query, &Count)?;
+            (count, Vec::new(), None)
+        }
+    } else if is_default_score_sort {
+        let top_docs = TopDocs::with_limit(req.size).and_offset(req.from);
+        if let Some(aggs) = aggs_req {
+            let agg_collector = AggregationCollector::from_aggs(aggs, Default::default());
+            let (count, docs, agg_res) =
+                searcher.search(&tantivy_query, &(Count, top_docs, agg_collector))?;
+            let hits = docs
+                .into_iter()
+                .map(|(score, addr)| (addr, Some(score), None))
+                .collect();
+            (count, hits, Some(agg_res))
+        } else {
+            let (count, docs) = searcher.search(&tantivy_query, &(Count, top_docs))?;
+            let hits = docs
+                .into_iter()
+                .map(|(score, addr)| (addr, Some(score), None))
+                .collect();
+            (count, hits, None)
+        }
+    } else if sort_clauses.len() == 1
+        && matches!(
+            &sort_clauses[0].target,
+            SortTarget::FastField {
+                field_type: FieldType::Long
+                    | FieldType::Integer
+                    | FieldType::Float
+                    | FieldType::Double
+                    | FieldType::Date
+                    | FieldType::Boolean,
+                ..
+            }
+        )
+    {
+        let (field_name, field_type) = match &sort_clauses[0].target {
+            SortTarget::FastField { name, field_type } => (name.as_str(), *field_type),
+            _ => unreachable!(),
+        };
+        let order = match sort_clauses[0].order {
+            SortOrder::Asc => Order::Asc,
+            SortOrder::Desc => Order::Desc,
+        };
+        let base_top = TopDocs::with_limit(req.size).and_offset(req.from);
+
+        macro_rules! run_fast_typed {
+            ($ty:ty, $wrap:expr) => {{
+                let top_docs = base_top.order_by_fast_field::<$ty>(field_name, order);
+                if let Some(aggs) = aggs_req {
+                    let agg_collector = AggregationCollector::from_aggs(aggs, Default::default());
+                    let (count, docs, agg_res) =
+                        searcher.search(&tantivy_query, &(Count, top_docs, agg_collector))?;
+                    let hits = docs
+                        .into_iter()
+                        .map(|(v, addr)| (addr, None, Some($wrap(v))))
+                        .collect();
+                    (count, hits, Some(agg_res))
+                } else {
+                    let (count, docs) = searcher.search(&tantivy_query, &(Count, top_docs))?;
+                    let hits = docs
+                        .into_iter()
+                        .map(|(v, addr)| (addr, None, Some($wrap(v))))
+                        .collect();
+                    (count, hits, None)
+                }
+            }};
+        }
+
+        match field_type {
+            FieldType::Float | FieldType::Double => run_fast_typed!(f64, FastSortVal::F64),
+            FieldType::Long | FieldType::Integer => run_fast_typed!(i64, FastSortVal::I64),
+            FieldType::Date => run_fast_typed!(TantivyDateTime, |dt: TantivyDateTime| {
+                FastSortVal::I64(dt.into_timestamp_millis())
+            }),
+            FieldType::Boolean => run_fast_typed!(bool, FastSortVal::Bool),
+            _ => unreachable!(),
+        }
+    } else {
+        let include_score = sort_clauses
+            .iter()
+            .any(|c: &SortClause| matches!(c.target, SortTarget::Score));
+        let sort_collector = MultiSortCollector::new(sort_clauses, req.size, req.from);
+        if let Some(aggs) = aggs_req {
+            let agg_collector = AggregationCollector::from_aggs(aggs, Default::default());
+            let (count, sorted_hits, agg_res) =
+                searcher.search(&tantivy_query, &(Count, sort_collector, agg_collector))?;
+            let hits = sorted_hits
+                .into_iter()
+                .map(|h| {
+                    let s = if include_score { Some(h.score) } else { None };
+                    let sv = Some(FastSortVal::Multi(
+                        h.sort_values.iter().map(|v| v.to_json()).collect(),
+                    ));
+                    (h.doc_address, s, sv)
+                })
+                .collect();
+            (count, hits, Some(agg_res))
+        } else {
+            let (count, sorted_hits) =
+                searcher.search(&tantivy_query, &(Count, sort_collector))?;
+            let hits = sorted_hits
+                .into_iter()
+                .map(|h| {
+                    let s = if include_score { Some(h.score) } else { None };
+                    let sv = Some(FastSortVal::Multi(
+                        h.sort_values.iter().map(|v| v.to_json()).collect(),
+                    ));
+                    (h.doc_address, s, sv)
+                })
+                .collect();
+            (count, hits, None)
+        }
+    };
+
+    let mut scores_buf = Vec::with_capacity(collected_hits.len());
+    for (_, sc, _) in &collected_hits {
+        if let Some(s) = sc {
+            scores_buf.push(*s);
+        }
+    }
+    let max_score = crate::simd::max_f32(&scores_buf);
+
+    let mut out = Vec::with_capacity(256 + collected_hits.len() * 256);
+    let mut ibuf = itoa::Buffer::new();
+    let mut fbuf = ryu::Buffer::new();
+
+    let took = start.elapsed().as_millis() as u64;
+    out.extend_from_slice(b"{\"took\":");
+    out.extend_from_slice(ibuf.format(took).as_bytes());
+    out.extend_from_slice(
+        b",\"timed_out\":false,\"_shards\":{\"total\":1,\"successful\":1,\"skipped\":0,\"failed\":0},\"hits\":{\"total\":",
+    );
+    if rest_total_hits_as_int {
+        out.extend_from_slice(ibuf.format(total_hits as u64).as_bytes());
+    } else {
+        out.extend_from_slice(b"{\"value\":");
+        out.extend_from_slice(ibuf.format(total_hits as u64).as_bytes());
+        out.extend_from_slice(b",\"relation\":\"eq\"}");
+    }
+    out.extend_from_slice(b",\"max_score\":");
+    match max_score {
+        Some(ms) if ms.is_finite() => out.extend_from_slice(fbuf.format(ms).as_bytes()),
+        _ => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"hits\":[");
+
+    let mut index_escaped = Vec::with_capacity(runtime.name.len() + 2);
+    write_json_str(&mut index_escaped, &runtime.name);
+
+    let fast_raw_source =
+        matches!(req.source_filter, SourceFilter::All) && req.docvalue_fields.is_empty();
+    let skip_source_entirely =
+        matches!(req.source_filter, SourceFilter::None) && req.docvalue_fields.is_empty();
+
+    for (idx, (doc_addr, score_opt, sort_val)) in collected_hits.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        let retrieved: TantivyDocument = searcher.doc(doc_addr)?;
+        let id = retrieved
+            .get_first(runtime.handles.id_field)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+
+        out.extend_from_slice(b"{\"_index\":");
+        out.extend_from_slice(&index_escaped);
+        out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
+        write_json_str(&mut out, id);
+
+        if req.include_version || req.include_seq_no {
+            let meta = runtime.doc_meta(id).unwrap_or(crate::engine::DocMeta {
+                version: 1,
+                seq_no: 0,
+                primary_term: 1,
+            });
+            if req.include_version {
+                out.extend_from_slice(b",\"_version\":");
+                out.extend_from_slice(ibuf.format(meta.version).as_bytes());
+            }
+            if req.include_seq_no {
+                out.extend_from_slice(b",\"_seq_no\":");
+                out.extend_from_slice(ibuf.format(meta.seq_no).as_bytes());
+                out.extend_from_slice(b",\"_primary_term\":");
+                out.extend_from_slice(ibuf.format(meta.primary_term).as_bytes());
+            }
+        }
+
+        out.extend_from_slice(b",\"_score\":");
+        match score_opt {
+            Some(sc) if sc.is_finite() => out.extend_from_slice(fbuf.format(sc).as_bytes()),
+            _ => out.extend_from_slice(b"null"),
+        }
+
+        if let Some(sf) = runtime.handles.source_field {
+            if !skip_source_entirely {
+                if let Some(raw_source) = retrieved.get_first(sf).and_then(|v| v.as_str()) {
+                    if fast_raw_source {
+                        // Zero-parse, zero-allocation raw JSON splice!
+                        out.extend_from_slice(b",\"_source\":");
+                        out.extend_from_slice(raw_source.trim().as_bytes());
+                    } else {
+                        let parsed_source: Value = crate::simd::parse_json_str(raw_source)?;
+                        let fields_out = build_docvalue_fields(&parsed_source, &req.docvalue_fields);
+                        if let Some(src_val) = req.source_filter.apply(parsed_source) {
+                            out.extend_from_slice(b",\"_source\":");
+                            serde_json::to_writer(&mut out, &src_val)
+                                .map_err(|e| EngineError::Internal(e.to_string()))?;
+                        }
+                        if let Some(fmap) = fields_out {
+                            out.extend_from_slice(b",\"fields\":");
+                            serde_json::to_writer(&mut out, &fmap)
+                                .map_err(|e| EngineError::Internal(e.to_string()))?;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(sv) = sort_val {
+            out.extend_from_slice(b",\"sort\":[");
+            match sv {
+                FastSortVal::F64(v) => {
+                    if v.is_finite() {
+                        out.extend_from_slice(fbuf.format(v).as_bytes());
+                    } else {
+                        out.extend_from_slice(b"null");
+                    }
+                }
+                FastSortVal::I64(v) => out.extend_from_slice(ibuf.format(v).as_bytes()),
+                FastSortVal::Bool(b) => {
+                    out.extend_from_slice(if b { b"true" } else { b"false" });
+                }
+                FastSortVal::Multi(vals) => {
+                    for (vi, v) in vals.iter().enumerate() {
+                        if vi > 0 {
+                            out.push(b',');
+                        }
+                        serde_json::to_writer(&mut out, v)
+                            .map_err(|e| EngineError::Internal(e.to_string()))?;
+                    }
+                }
+            }
+            out.push(b']');
+        }
+
+        out.push(b'}');
+    }
+
+    out.extend_from_slice(b"]}");
+
+    if let Some(agg_res) = agg_res_opt {
+        out.extend_from_slice(b",\"aggregations\":");
+        serde_json::to_writer(&mut out, &agg_res)
+            .map_err(|e| EngineError::Internal(e.to_string()))?;
+    }
+
+    out.push(b'}');
+    Ok(out)
+}
+
+#[inline]
+fn write_json_str(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1f => {
+                if i > start {
+                    out.extend_from_slice(&bytes[start..i]);
+                }
+                let hex = b"0123456789abcdef";
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    hex[(b >> 4) as usize],
+                    hex[(b & 0x0f) as usize],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => None,
+        };
+        if let Some(rep) = esc {
+            if i > start {
+                out.extend_from_slice(&bytes[start..i]);
+            }
+            out.extend_from_slice(rep);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    out.push(b'"');
 }

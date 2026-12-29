@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tracing::warn;
 
+use crate::engine::cache::QueryCache;
 use crate::engine::index::{IndexRuntime, ManagedIndex};
 use crate::engine::storage::{IndexStorage, RamStorage};
 use crate::error::{EngineError, EngineResult};
@@ -17,6 +18,8 @@ pub struct EngineConfig {
     pub cluster_name: String,
     pub writer_memory_bytes: usize,
     pub auto_refresh_interval: Option<Duration>,
+    /// Maximum number of cached search responses across all shards (`0` disables cache).
+    pub query_cache_max_entries: usize,
 }
 
 impl Default for EngineConfig {
@@ -26,6 +29,7 @@ impl Default for EngineConfig {
             cluster_name: "sam-cluster".to_string(),
             writer_memory_bytes: 15_000_000,
             auto_refresh_interval: Some(Duration::from_millis(1000)),
+            query_cache_max_entries: 1024,
         }
     }
 }
@@ -34,6 +38,7 @@ pub struct Engine {
     pub config: EngineConfig,
     pub cluster_uuid: String,
     pub node_id: String,
+    pub query_cache: QueryCache,
     storage: Arc<dyn IndexStorage>,
     indices: Arc<RwLock<HashMap<String, Arc<ManagedIndex>>>>,
     /// alias_name -> set of concrete index names
@@ -52,10 +57,12 @@ impl Engine {
     }
 
     pub fn with_storage(config: EngineConfig, storage: Arc<dyn IndexStorage>) -> Arc<Self> {
+        let cache_max = config.query_cache_max_entries;
         Arc::new(Self {
             config,
             cluster_uuid: uuid::Uuid::new_v4().to_string(),
             node_id: uuid::Uuid::new_v4().to_string().replace('-', "")[..22].to_string(),
+            query_cache: QueryCache::new(cache_max),
             storage,
             indices: Arc::new(RwLock::new(HashMap::new())),
             aliases: Arc::new(RwLock::new(BTreeMap::new())),
@@ -92,6 +99,7 @@ impl Engine {
 
         let mapping_opt = IndexMapping::from_spec(req.mappings.as_ref())?;
         let dynamic = IndexMapping::dynamic_from_spec(req.mappings.as_ref())?;
+        let source_enabled = IndexMapping::source_enabled_from_spec(req.mappings.as_ref());
         let initial_aliases = req.aliases.clone();
 
         {
@@ -114,7 +122,12 @@ impl Engine {
                     )?;
                     ManagedIndex::new_ready(runtime, req.settings)
                 }
-                None => ManagedIndex::new_pending(name.to_string(), dynamic, req.settings),
+                None => ManagedIndex::new_pending(
+                    name.to_string(),
+                    dynamic,
+                    source_enabled,
+                    req.settings,
+                ),
             };
 
             guard.insert(name.to_string(), Arc::new(managed));
@@ -153,6 +166,7 @@ impl Engine {
             }
         }
         alias_guard.retain(|_, set| !set.is_empty());
+        self.query_cache.clear();
         Ok(())
     }
 
@@ -336,6 +350,29 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    pub fn force_merge_index(&self, pattern: &str, max_num_segments: usize) -> EngineResult<u32> {
+        let targets = self.resolve_indices(pattern)?;
+        let mut merged = 0u32;
+        for managed in targets {
+            if let Some(rt) = managed.runtime_if_ready()? {
+                rt.force_merge(max_num_segments)?;
+                merged += 1;
+            }
+        }
+        Ok(merged)
+    }
+
+    pub fn force_merge_all(&self, max_num_segments: usize) -> EngineResult<u32> {
+        let mut merged = 0u32;
+        for managed in self.list_all_indices() {
+            if let Some(rt) = managed.runtime_if_ready()? {
+                rt.force_merge(max_num_segments)?;
+                merged += 1;
+            }
+        }
+        Ok(merged)
     }
 
     // --- Alias Management ---

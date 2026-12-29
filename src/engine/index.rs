@@ -46,7 +46,10 @@ pub struct ConcurrencyCheck {
 
 /// Lifecycle state of an index.
 pub enum IndexLifecycle {
-    Pending { dynamic: DynamicMode },
+    Pending {
+        dynamic: DynamicMode,
+        source_enabled: bool,
+    },
     Ready(Arc<IndexRuntime>),
 }
 
@@ -69,6 +72,9 @@ pub struct IndexRuntime {
     doc_versions: RwLock<FxHashMap<u64, u64>>,
     seq_counter: AtomicU64,
     dirty: AtomicBool,
+    /// Monotonically incremented whenever `reader.reload()` publishes a new segment snapshot.
+    /// Used by the query cache for lock-free generation-based invalidation.
+    reader_generation: AtomicU64,
 }
 
 impl IndexRuntime {
@@ -100,7 +106,25 @@ impl IndexRuntime {
             doc_versions: RwLock::new(FxHashMap::default()),
             seq_counter: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
+            reader_generation: AtomicU64::new(1),
         })
+    }
+
+    #[inline]
+    pub fn reader_generation(&self) -> u64 {
+        self.reader_generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn num_segments(&self) -> usize {
+        self.reader.searcher().segment_readers().len()
+    }
+
+    #[inline]
+    fn reload_reader(&self) -> EngineResult<()> {
+        self.reader.reload()?;
+        self.reader_generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     #[inline]
@@ -129,7 +153,12 @@ impl IndexRuntime {
     }
 
     /// Lock-free (writer-free) single-document lookup by `_id`.
+    /// Returns `Ok(None)` when the document does not exist or `_source` is disabled.
     pub fn get_doc_source(&self, id: &str) -> EngineResult<Option<Value>> {
+        let Some(source_field) = self.handles.source_field else {
+            return Ok(None);
+        };
+
         if self.dirty.load(Ordering::Acquire) {
             let pending = self
                 .uncommitted_docs
@@ -150,7 +179,7 @@ impl IndexRuntime {
         if let Some((_, doc_addr)) = top_docs.into_iter().next() {
             let retrieved: TantivyDocument = searcher.doc(doc_addr)?;
             if let Some(raw) = retrieved
-                .get_first(self.handles.source_field)
+                .get_first(source_field)
                 .and_then(|v| v.as_str())
             {
                 return Ok(Some(crate::simd::parse_json_str(raw)?));
@@ -159,7 +188,16 @@ impl IndexRuntime {
         Ok(None)
     }
 
-    pub fn get_doc_with_meta(&self, id: &str) -> EngineResult<Option<(Value, DocMeta)>> {
+    /// Returns `Some((source_opt, meta))` if the document exists. When `_source.enabled == false`,
+    /// `source_opt` is `None` while the document still resolves as found.
+    pub fn get_doc_with_meta(&self, id: &str) -> EngineResult<Option<(Option<Value>, DocMeta)>> {
+        if !self.mapping.source_enabled {
+            let Some(meta) = self.doc_meta(id) else {
+                return Ok(None);
+            };
+            return Ok(Some((None, meta)));
+        }
+
         let Some(src) = self.get_doc_source(id)? else {
             return Ok(None);
         };
@@ -168,7 +206,7 @@ impl IndexRuntime {
             seq_no: 0,
             primary_term: 1,
         });
-        Ok(Some((src, meta)))
+        Ok(Some((Some(src), meta)))
     }
 
     pub fn doc_exists(&self, id: &str) -> EngineResult<bool> {
@@ -176,6 +214,9 @@ impl IndexRuntime {
         if let Ok(g) = self.doc_versions.read() {
             if !g.contains_key(&key) {
                 return Ok(false);
+            }
+            if !self.mapping.source_enabled {
+                return Ok(true);
             }
         }
         Ok(self.get_doc_source(id)?.is_some())
@@ -274,8 +315,11 @@ impl IndexRuntime {
         refresh_immediately: bool,
         check: ConcurrencyCheck,
     ) -> EngineResult<(bool, DocMeta)> {
-        let raw_source =
-            serde_json::to_string(source).map_err(|e| EngineError::Internal(e.to_string()))?;
+        let raw_source = if self.mapping.source_enabled {
+            serde_json::to_string(source).map_err(|e| EngineError::Internal(e.to_string()))?
+        } else {
+            String::new()
+        };
         let (doc, unknown_fields) =
             json_to_tantivy_doc(id, source, &raw_source, &self.mapping, &self.handles)?;
         if !unknown_fields.is_empty() {
@@ -303,7 +347,7 @@ impl IndexRuntime {
 
         if refresh_immediately {
             writer.commit()?;
-            self.reader.reload()?;
+            self.reload_reader()?;
             self.dirty.store(false, Ordering::Release);
             let mut pending = self.uncommitted_docs.write().map_err(|_| {
                 EngineError::Internal("uncommitted_docs lock poisoned".to_string())
@@ -311,10 +355,12 @@ impl IndexRuntime {
             pending.clear();
         } else {
             self.dirty.store(true, Ordering::Release);
-            let mut pending = self.uncommitted_docs.write().map_err(|_| {
-                EngineError::Internal("uncommitted_docs lock poisoned".to_string())
-            })?;
-            pending.insert(id.to_string(), Some(raw_source));
+            if self.mapping.source_enabled {
+                let mut pending = self.uncommitted_docs.write().map_err(|_| {
+                    EngineError::Internal("uncommitted_docs lock poisoned".to_string())
+                })?;
+                pending.insert(id.to_string(), Some(raw_source));
+            }
         }
 
         Ok((existed, meta))
@@ -326,8 +372,11 @@ impl IndexRuntime {
         source: &Value,
         refresh_immediately: bool,
     ) -> EngineResult<DocMeta> {
-        let raw_source =
-            serde_json::to_string(source).map_err(|e| EngineError::Internal(e.to_string()))?;
+        let raw_source = if self.mapping.source_enabled {
+            serde_json::to_string(source).map_err(|e| EngineError::Internal(e.to_string()))?
+        } else {
+            String::new()
+        };
         let (doc, _) =
             json_to_tantivy_doc(id, source, &raw_source, &self.mapping, &self.handles)?;
 
@@ -349,7 +398,7 @@ impl IndexRuntime {
 
         if refresh_immediately {
             writer.commit()?;
-            self.reader.reload()?;
+            self.reload_reader()?;
             self.dirty.store(false, Ordering::Release);
             let mut pending = self.uncommitted_docs.write().map_err(|_| {
                 EngineError::Internal("uncommitted_docs lock poisoned".to_string())
@@ -357,10 +406,12 @@ impl IndexRuntime {
             pending.clear();
         } else {
             self.dirty.store(true, Ordering::Release);
-            let mut pending = self.uncommitted_docs.write().map_err(|_| {
-                EngineError::Internal("uncommitted_docs lock poisoned".to_string())
-            })?;
-            pending.insert(id.to_string(), Some(raw_source));
+            if self.mapping.source_enabled {
+                let mut pending = self.uncommitted_docs.write().map_err(|_| {
+                    EngineError::Internal("uncommitted_docs lock poisoned".to_string())
+                })?;
+                pending.insert(id.to_string(), Some(raw_source));
+            }
         }
 
         Ok(meta)
@@ -374,6 +425,12 @@ impl IndexRuntime {
         refresh_immediately: bool,
         check: ConcurrencyCheck,
     ) -> EngineResult<(bool, DocMeta, Value)> {
+        if !self.mapping.source_enabled {
+            return Err(EngineError::IllegalArgument(
+                "cannot perform partial update when _source is disabled".to_string(),
+            ));
+        }
+
         let mut writer = self
             .writer
             .lock()
@@ -409,7 +466,7 @@ impl IndexRuntime {
 
         if refresh_immediately {
             writer.commit()?;
-            self.reader.reload()?;
+            self.reload_reader()?;
             self.dirty.store(false, Ordering::Release);
             let mut pending = self.uncommitted_docs.write().map_err(|_| {
                 EngineError::Internal("uncommitted_docs lock poisoned".to_string())
@@ -442,7 +499,7 @@ impl IndexRuntime {
 
         if refresh_immediately {
             writer.commit()?;
-            self.reader.reload()?;
+            self.reload_reader()?;
             self.dirty.store(false, Ordering::Release);
             let mut pending = self
                 .uncommitted_docs
@@ -451,11 +508,15 @@ impl IndexRuntime {
             pending.clear();
         } else {
             self.dirty.store(true, Ordering::Release);
-            let mut pending = self
-                .uncommitted_docs
-                .write()
-                .map_err(|_| EngineError::Internal("uncommitted_docs lock poisoned".to_string()))?;
-            pending.insert(id.to_string(), None);
+            if self.mapping.source_enabled {
+                let mut pending = self
+                    .uncommitted_docs
+                    .write()
+                    .map_err(|_| {
+                        EngineError::Internal("uncommitted_docs lock poisoned".to_string())
+                    })?;
+                pending.insert(id.to_string(), None);
+            }
         }
 
         Ok((true, meta))
@@ -502,7 +563,7 @@ impl IndexRuntime {
         if commit_at_end {
             if mutated || self.dirty.load(Ordering::Acquire) {
                 writer.commit()?;
-                self.reader.reload()?;
+                self.reload_reader()?;
                 self.dirty.store(false, Ordering::Release);
                 let mut pending = self.uncommitted_docs.write().map_err(|_| {
                     EngineError::Internal("uncommitted_docs lock poisoned".to_string())
@@ -511,7 +572,7 @@ impl IndexRuntime {
             }
         } else if mutated {
             self.dirty.store(true, Ordering::Release);
-            if !staged_docs.is_empty() {
+            if !staged_docs.is_empty() && self.mapping.source_enabled {
                 let mut pending = self.uncommitted_docs.write().map_err(|_| {
                     EngineError::Internal("uncommitted_docs lock poisoned".to_string())
                 })?;
@@ -530,7 +591,7 @@ impl IndexRuntime {
                 .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
             if self.dirty.load(Ordering::Acquire) {
                 writer.commit()?;
-                self.reader.reload()?;
+                self.reload_reader()?;
                 self.dirty.store(false, Ordering::Release);
                 let mut pending = self.uncommitted_docs.write().map_err(|_| {
                     EngineError::Internal("uncommitted_docs lock poisoned".to_string())
@@ -539,7 +600,7 @@ impl IndexRuntime {
                 return Ok(());
             }
         }
-        self.reader.reload()?;
+        self.reload_reader()?;
         Ok(())
     }
 
@@ -549,6 +610,44 @@ impl IndexRuntime {
         }
         self.refresh()?;
         Ok(true)
+    }
+
+    /// Commits pending changes and merges searchable segments down to `max_num_segments`
+    /// (default `1`), reducing segment fan-out, search latency, and memory overhead.
+    pub fn force_merge(&self, max_num_segments: usize) -> EngineResult<()> {
+        let target = max_num_segments.max(1);
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
+
+        if self.dirty.load(Ordering::Acquire) {
+            writer.commit()?;
+            self.dirty.store(false, Ordering::Release);
+            let mut pending = self
+                .uncommitted_docs
+                .write()
+                .map_err(|_| EngineError::Internal("uncommitted_docs lock poisoned".to_string()))?;
+            pending.clear();
+        }
+
+        let segment_ids = self.index.searchable_segment_ids()?;
+        if segment_ids.len() > target {
+            let merge_count = segment_ids.len() - target + 1;
+            let to_merge = &segment_ids[..merge_count];
+            if to_merge.len() >= 2 {
+                writer
+                    .merge(to_merge)
+                    .wait()
+                    .map_err(|e| EngineError::Internal(format!("force merge failed: {e}")))?;
+                writer.commit()?;
+            }
+        }
+
+        self.reload_reader()?;
+        // Release old pre-merge segment buffers immediately in RamDirectory.
+        let _ = writer.garbage_collect_files().wait();
+        Ok(())
     }
 }
 
@@ -707,7 +806,12 @@ impl ManagedIndex {
         }
     }
 
-    pub fn new_pending(name: String, dynamic: DynamicMode, settings: Option<Value>) -> Self {
+    pub fn new_pending(
+        name: String,
+        dynamic: DynamicMode,
+        source_enabled: bool,
+        settings: Option<Value>,
+    ) -> Self {
         let uuid = uuid::Uuid::new_v4().to_string();
         let creation_date_ms = Utc::now().timestamp_millis();
         let merged_settings = build_default_settings(&name, &uuid, creation_date_ms, settings);
@@ -716,7 +820,10 @@ impl ManagedIndex {
             uuid,
             creation_date_ms,
             settings: RwLock::new(merged_settings),
-            lifecycle: RwLock::new(IndexLifecycle::Pending { dynamic }),
+            lifecycle: RwLock::new(IndexLifecycle::Pending {
+                dynamic,
+                source_enabled,
+            }),
         }
     }
 
@@ -775,8 +882,12 @@ impl ManagedIndex {
             .map_err(|_| EngineError::Internal("index lifecycle lock poisoned".to_string()))?;
         match &*guard {
             IndexLifecycle::Ready(rt) => Ok(Arc::clone(rt)),
-            IndexLifecycle::Pending { dynamic } => {
-                let mapping = IndexMapping::infer_from_document(first_doc, *dynamic)?;
+            IndexLifecycle::Pending {
+                dynamic,
+                source_enabled,
+            } => {
+                let mapping =
+                    IndexMapping::infer_from_document(first_doc, *dynamic, *source_enabled)?;
                 let rt = Arc::new(IndexRuntime::create(
                     self.name.clone(),
                     mapping,

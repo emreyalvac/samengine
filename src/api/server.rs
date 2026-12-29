@@ -10,7 +10,11 @@ use monoio::net::TcpStream;
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::{debug, info, warn};
 
-use crate::api::http::ApiResponse;
+use crate::api::compression::{
+    compress_body, decompress_body, negotiate_accept_encoding, parse_content_encoding,
+    RequestEncoding, ResponseEncoding,
+};
+use crate::api::http::{ApiResponse, RequestHeaders};
 use crate::api::ApiRouter;
 
 const READ_CHUNK_SIZE: usize = 8192;
@@ -219,7 +223,19 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
     let mut write_buf: Vec<u8> = Vec::with_capacity(4096);
 
     loop {
-        let (method, target, _version, header_len, body_mode, keep_alive, expect_continue) = loop {
+        let (
+            method,
+            target,
+            _version,
+            header_len,
+            body_mode,
+            keep_alive,
+            expect_continue,
+            req_encoding,
+            resp_encoding,
+            authorization,
+            x_api_key,
+        ) = loop {
             if !buf.is_empty() {
                 let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
                 let mut req = httparse::Request::new(&mut headers);
@@ -239,6 +255,10 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
                         let mut conn_close = false;
                         let mut conn_keep_alive = false;
                         let mut expect_100 = false;
+                        let mut req_encoding = RequestEncoding::Identity;
+                        let mut resp_encoding = ResponseEncoding::Identity;
+                        let mut authorization: Option<String> = None;
+                        let mut x_api_key: Option<String> = None;
 
                         for h in req.headers.iter() {
                             if h.name.eq_ignore_ascii_case("content-length") {
@@ -266,6 +286,22 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
                                     if s.eq_ignore_ascii_case("100-continue") {
                                         expect_100 = true;
                                     }
+                                }
+                            } else if h.name.eq_ignore_ascii_case("content-encoding") {
+                                if let Ok(s) = std::str::from_utf8(h.value) {
+                                    req_encoding = parse_content_encoding(s);
+                                }
+                            } else if h.name.eq_ignore_ascii_case("accept-encoding") {
+                                if let Ok(s) = std::str::from_utf8(h.value) {
+                                    resp_encoding = negotiate_accept_encoding(s);
+                                }
+                            } else if h.name.eq_ignore_ascii_case("authorization") {
+                                if let Ok(s) = std::str::from_utf8(h.value) {
+                                    authorization = Some(s.to_string());
+                                }
+                            } else if h.name.eq_ignore_ascii_case("x-api-key") {
+                                if let Ok(s) = std::str::from_utf8(h.value) {
+                                    x_api_key = Some(s.to_string());
                                 }
                             }
                         }
@@ -297,6 +333,10 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
                             body_mode,
                             keep_alive,
                             expect_100,
+                            req_encoding,
+                            resp_encoding,
+                            authorization,
+                            x_api_key,
                         );
                     }
                     Ok(httparse::Status::Partial) => {
@@ -367,13 +407,97 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
             }
         };
 
-        let body_slice: &[u8] = match &body_owned {
+        let raw_body_slice: &[u8] = match &body_owned {
             Some(decoded) => decoded.as_slice(),
             None => &buf[header_len..total_consumed],
         };
 
+        let decompressed_body: Option<Vec<u8>> = if req_encoding == RequestEncoding::Identity
+            || raw_body_slice.is_empty()
+        {
+            if req_encoding == RequestEncoding::Unsupported {
+                let resp = ApiResponse::json(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    &serde_json::json!({
+                        "error": {
+                            "type": "unsupported_media_type_exception",
+                            "reason": "unsupported Content-Encoding; supported values are gzip, zstd, identity"
+                        },
+                        "status": 415
+                    }),
+                    false,
+                );
+                resp.encode_http1_into(keep_alive, method == Method::HEAD, &mut write_buf);
+                let (write_res, returned_w) = stream.write_all(write_buf).await;
+                write_buf = returned_w;
+                if write_res.is_err() || !keep_alive {
+                    return;
+                }
+                if total_consumed >= buf.len() {
+                    buf.clear();
+                } else {
+                    buf.drain(..total_consumed);
+                }
+                continue;
+            }
+            None
+        } else {
+            match decompress_body(req_encoding, raw_body_slice, MAX_BODY_BYTES) {
+                Ok(plain) => Some(plain),
+                Err(status) => {
+                    let reason = match status {
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                            "unsupported Content-Encoding; supported values are gzip, zstd, identity"
+                        }
+                        StatusCode::PAYLOAD_TOO_LARGE => {
+                            "decompressed request body exceeds maximum allowed size"
+                        }
+                        _ => "failed to decompress request body",
+                    };
+                    let resp = ApiResponse::json(
+                        status,
+                        &serde_json::json!({
+                            "error": {
+                                "type": "illegal_argument_exception",
+                                "reason": reason
+                            },
+                            "status": status.as_u16()
+                        }),
+                        false,
+                    );
+                    resp.encode_http1_into(keep_alive, method == Method::HEAD, &mut write_buf);
+                    let (write_res, returned_w) = stream.write_all(write_buf).await;
+                    write_buf = returned_w;
+                    if write_res.is_err() || !keep_alive {
+                        return;
+                    }
+                    if total_consumed >= buf.len() {
+                        buf.clear();
+                    } else {
+                        buf.drain(..total_consumed);
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let body_slice: &[u8] = match &decompressed_body {
+            Some(plain) => plain.as_slice(),
+            None => raw_body_slice,
+        };
+
         let is_head = method == Method::HEAD;
-        let response = router.dispatch(method, &target, body_slice);
+        let req_headers = RequestHeaders {
+            authorization: authorization.as_deref(),
+            x_api_key: x_api_key.as_deref(),
+        };
+        let mut response = router.dispatch_with_headers(method, &target, body_slice, req_headers);
+        if !is_head && resp_encoding != ResponseEncoding::Identity {
+            if let Some((enc_name, compressed)) = compress_body(resp_encoding, &response.body) {
+                response.body = compressed;
+                response.content_encoding = Some(enc_name);
+            }
+        }
         response.encode_http1_into(keep_alive, is_head, &mut write_buf);
 
         let (write_res, returned_w) = stream.write_all(write_buf).await;

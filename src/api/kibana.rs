@@ -620,16 +620,23 @@ pub fn mget_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
                     None => None,
                 };
                 match found {
-                    Some((src, meta)) => out_docs.push(json!({
-                        "_index": concrete,
-                        "_type": "_doc",
-                        "_id": id,
-                        "_version": meta.version,
-                        "_seq_no": meta.seq_no,
-                        "_primary_term": meta.primary_term,
-                        "found": true,
-                        "_source": src
-                    })),
+                    Some((src_opt, meta)) => {
+                        let mut doc_obj = json!({
+                            "_index": concrete,
+                            "_type": "_doc",
+                            "_id": id,
+                            "_version": meta.version,
+                            "_seq_no": meta.seq_no,
+                            "_primary_term": meta.primary_term,
+                            "found": true,
+                        });
+                        if let Some(src) = src_opt {
+                            if let Some(m) = doc_obj.as_object_mut() {
+                                m.insert("_source".to_string(), src);
+                            }
+                        }
+                        out_docs.push(doc_obj);
+                    }
                     None => out_docs.push(json!({
                         "_index": concrete,
                         "_type": "_doc",
@@ -892,18 +899,5 @@ pub fn refresh_all(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 }
 
 pub fn search_all(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
-    let body_val = if req.body.is_empty() || simd::is_all_ascii_whitespace(req.body) {
-        None
-    } else {
-        Some(parse_json_or_empty(req.body)?)
-    };
-    let resp = execute_pattern_search(req.engine, "*", body_val.as_ref())?;
-    if req.query_param("rest_total_hits_as_int").as_deref() == Some("true") {
-        let mut json_val =
-            serde_json::to_value(resp).map_err(|e| EngineError::Internal(e.to_string()))?;
-        convert_total_hits_to_int(&mut json_val);
-        Ok(req.json_ok(&json_val))
-    } else {
-        Ok(req.json_ok(&resp))
-    }
+    crate::api::handlers::execute_cached_search_response(req, "*")
 }

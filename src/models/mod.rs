@@ -35,10 +35,28 @@ pub struct CreateIndexRequest {
     pub aliases: Option<serde_json::Map<String, Value>>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct SourceMappingSpec {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for SourceMappingSpec {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct MappingsSpec {
     #[serde(default)]
     pub dynamic: Option<Value>,
+    #[serde(default)]
+    pub _source: Option<SourceMappingSpec>,
     #[serde(default)]
     pub properties: Option<serde_json::Map<String, Value>>,
     #[serde(default)]

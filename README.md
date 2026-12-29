@@ -18,6 +18,10 @@ Environment variables:
 - `SAM_WORKERS` — thread-per-core `monoio` worker count with `SO_REUSEPORT` (default: available CPU cores)
 - `SAM_REFRESH_INTERVAL_MS` — background commit/reload interval for dirty indices in milliseconds; `0` disables auto-refresh (default `1000`)
 - `SAM_WRITER_HEAP_BYTES` — per-index Tantivy `IndexWriter` heap budget in bytes, minimum 15 MB (default `15000000`)
+- `SAM_QUERY_CACHE_MAX_ENTRIES` — maximum cached search responses across all shards; `0` disables the query cache (default `1024`)
+- `SAM_API_KEY` — optional comma-separated API keys (accepted via `Authorization: ApiKey <key>`, `Authorization: Bearer <key>`, or `X-API-Key: <key>`)
+- `SAM_BASIC_AUTH` — optional comma-separated `user:password` pairs for HTTP Basic Auth
+- `SAM_METRICS_PUBLIC` — set to `true` or `1` to allow unauthenticated scraping of `/_metrics` when auth is enabled (default `false`)
 - `SAM_NODE_NAME` — node name reported by `GET /` (default `sam-node-1`)
 - `SAM_CLUSTER_NAME` — cluster name reported by `GET /` (default `sam-cluster`)
 - `RUST_LOG` — tracing filter (default `info`)
@@ -99,14 +103,14 @@ Kibana will be available at `http://localhost:5601`. On startup it creates `.kib
 
 ### Endpoints
 
-- Core: `GET /`, `PUT/GET/HEAD/DELETE /{index}`, `POST/GET /{index}/_refresh`, `POST/GET /_refresh`
+- Core: `GET /`, `PUT/GET/HEAD/DELETE /{index}`, `POST/GET /{index}/_refresh`, `POST/GET /_refresh`, `POST /{index}/_forcemerge`, `POST /_forcemerge`
 - Documents: `PUT/POST /{index}/_doc/{id}`, `POST /{index}/_doc`, `GET/HEAD/DELETE /{index}/_doc/{id}`, `GET /{index}/_doc/{id}/_source`, `PUT/POST /{index}/_create/{id}`, `POST /{index}/_update/{id}`, `POST /_mget`, `POST /{index}/_mget`
 - Bulk & Search: `POST /{index}/_bulk`, `POST /_bulk`, `POST/GET /{index}/_search`, `POST/GET /_search`, `POST /_msearch`, `POST /{index}/_msearch`, `POST/GET /{index}/_count`, `POST/GET /_count`, `POST /{index}/_delete_by_query`, `POST /_reindex`
-- Metadata & Kibana support: `/_nodes`, `/_cluster/{health,settings,state,stats}`, `/_aliases`, `/_alias`, `/{index}/_alias`, `/{index}/_mapping`, `/{index}/_settings`, `/_template`, `/_index_template`, `/_field_caps`, `/{index}/_field_caps`, `/_cat/{indices,templates,aliases,health}`
+- Observability & Metadata: `GET /_metrics` (Prometheus text exposition), `/_nodes`, `/_cluster/{health,settings,state,stats}`, `/_aliases`, `/_alias`, `/{index}/_alias`, `/{index}/_mapping`, `/{index}/_settings`, `/_template`, `/_index_template`, `/_field_caps`, `/{index}/_field_caps`, `/_cat/{indices,templates,aliases,health}`
 
 ### Mapping types
 
-`text` (with `fields` multi-fields), `keyword`, `long`, `integer`, `float`, `double`, `boolean`, `date` (RFC 3339, `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, epoch millis, and basic `now-15m` date math), plus nested `properties` flattened via dotted paths (e.g. `meta.brand`).
+`text` (with `fields` multi-fields), `keyword`, `long`, `integer`, `float`, `double`, `boolean`, `date` (RFC 3339, `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, epoch millis, and basic `now-15m` date math), plus nested `properties` flattened via dotted paths (e.g. `meta.brand`) and `"_source": { "enabled": false }` for search/aggregation-only indices with minimal RAM usage.
 
 ### Query DSL
 
@@ -136,7 +140,7 @@ Unsupported query types, unknown fields on user indices, or sorting/aggregating 
 
 **Internal fields & fast fields.** Every schema includes `_id` (`STRING | STORED`), `_source` (`STORED` raw JSON to avoid type loss), and `_field_names` (`STRING`, storing all present non-null field paths so `exists` works across all types including `text`). All non-`text` fields are indexed with `FAST`, so sorting (`MultiSortCollector`) and aggregations read directly from columnar storage without touching `_source`.
 
-**HTTP & SIMD hot paths.** Instead of a generic framework + Tower middleware stack, `sam_engine` runs a thread-per-core `monoio` worker pool (`io_uring` + `SO_REUSEPORT` on Linux; round-robin multi-core connection dispatch over `kqueue` on macOS/BSD, with `TCP_NODELAY`), reuses read/write buffers per Keep-Alive connection, parses HTTP/1.1 with SIMD-accelerated `httparse` (Keep-Alive, pipelining, `Content-Length`, `Transfer-Encoding: chunked`, `Expect: 100-continue`), dispatches synchronously through a pre-compiled `matchit` radix tree, and uses `mimalloc` as the global allocator. Single-column numeric/date/boolean sorting takes Tantivy's zero-allocation `TopDocs::order_by_fast_field` path, and clean read paths skip uncommitted/version `RwLock` checks. Bulk ingest uses `simd_json::BorrowedValue` directly over raw NDJSON slices, parallelizes `TantivyDocument` building across cores, tracks document versions in a packed `FxHashMap<u64, u64>` (skipping `delete_term` for new IDs), and compresses `_source` blocks with Zstd level 1. `src/simd.rs` provides explicit AArch64 NEON / x86_64 SSE2 routines for ASCII whitespace scanning, index-name validation, ASCII lowercasing, and score/metric reductions.
+**HTTP, compression, caching & SIMD hot paths.** Instead of a generic framework + Tower middleware stack, `sam_engine` runs a thread-per-core `monoio` worker pool (`io_uring` + `SO_REUSEPORT` on Linux; round-robin multi-core connection dispatch over `kqueue` on macOS/BSD, with `TCP_NODELAY`), reuses read/write buffers per Keep-Alive connection, parses HTTP/1.1 with SIMD-accelerated `httparse` (Keep-Alive, pipelining, `Content-Length`, `Transfer-Encoding: chunked`, `Expect: 100-continue`, `gzip`/`zstd` request decompression and response compression), dispatches synchronously through a pre-compiled `matchit` radix tree, and uses `mimalloc` as the global allocator. Single-index compact `_search` (`?pretty=false`) writes JSON directly into a byte buffer with `itoa`/`ryu` and splices stored `_source` bytes verbatim without intermediate `serde_json::Value` trees; repeated queries against unchanged index generations are served from a sharded segment-generation-aware `QueryCache`. Single-column numeric/date/boolean sorting takes Tantivy's zero-allocation `TopDocs::order_by_fast_field` path, and clean read paths skip uncommitted/version `RwLock` checks. Bulk ingest uses `simd_json::BorrowedValue` directly over raw NDJSON slices, parallelizes `TantivyDocument` building across cores, tracks document versions in a packed `FxHashMap<u64, u64>` (skipping `delete_term` for new IDs), and compresses `_source` blocks with Zstd level 1 (or skips storing `_source` completely when `_source.enabled` is `false`). `src/simd.rs` provides explicit AArch64 NEON / x86_64 SSE2 routines for ASCII whitespace scanning, index-name validation, ASCII lowercasing, and score/metric reductions.
 
 **Concurrency & commits.** The index registry is behind `Arc<RwLock<HashMap<...>>>`. Search and `GET _doc` paths never acquire the `IndexWriter` mutex: `IndexReader` runs with `ReloadPolicy::Manual` for lock-free MVCC reads, while a small per-index uncommitted map gives `GET _doc/{id}` immediate read-your-writes consistency without committing on every write. `_bulk` acquires the writer once and commits once at the end of the batch; single writes become searchable on `_refresh`, `?refresh=true`, or the background `monoio` timer tick.
 
@@ -151,19 +155,23 @@ src/
 ├── models/mod.rs      # request/response DTOs
 ├── mapping/mod.rs     # ES mapping -> Tantivy schema & JSON conversion
 ├── engine/
+│   ├── cache.rs       # sharded segment-generation-aware query/filter cache
 │   ├── storage.rs     # IndexStorage trait + RamStorage
-│   ├── index.rs       # IndexRuntime, ManagedIndex, reader/writer coordination
+│   ├── index.rs       # IndexRuntime, ManagedIndex, reader/writer coordination, _forcemerge
 │   └── manager.rs     # index/alias/template registry & background refresh
 ├── dsl/
-│   ├── mod.rs         # search execution, multi-index merge, _source filtering
+│   ├── mod.rs         # search execution, zero-Value JSON writer, multi-index merge, _source filtering
 │   ├── query.rs       # AST parser, validator, Tantivy query builder
 │   ├── sort.rs        # MultiSortCollector (fast-field + _score top-k)
 │   └── aggs.rs        # aggregation validation & Tantivy collector bridge
 └── api/
-    ├── mod.rs         # matchit radix-tree router & synchronous dispatch
+    ├── mod.rs         # matchit radix-tree router, auth gate, metrics recording
+    ├── auth.rs        # optional constant-time API Key & Basic Auth
+    ├── compression.rs # HTTP gzip & zstd request decompression / response compression
+    ├── metrics.rs     # lock-free Prometheus /_metrics exporter & live RSS
     ├── server.rs      # monoio (io_uring/kqueue) + httparse HTTP/1.1 loop
     ├── http.rs        # zero-framework ApiRequest / ApiResponse & framing
-    ├── handlers.rs    # core CRUD, refresh, search endpoints
+    ├── handlers.rs    # core CRUD, refresh, forcemerge, cached search endpoints
     ├── bulk.rs        # SIMD NDJSON parser & single-commit bulk execution
     └── kibana.rs      # cluster, alias, template, _field_caps, _msearch, _mget
 ```
@@ -174,11 +182,14 @@ Measured on Apple M4 (10 cores / 1000% CPU max, 16 GB RAM), `--release` build (`
 
 | Stage (`doc_count = 10,000,000`) | Throughput | p50 | p95 | p99 | CPU (Avg / Peak) | RSS (Peak / End) | Errors |
 |---|---:|---:|---:|---:|---|---|---:|
-| **Bulk ingest** (400 × 25k NDJSON, 2.08 GB, `refresh=false` + final `_refresh`) | **247,066 docs/s** (40.5 s) | — | — | — | 332% / 467% | 2,448 MB / 2,392 MB | 0 |
-| **Full-text + filter + sort** (`bool` `match` AND + `term` + `range` + `sort price desc`, 32 conns, 10s, 25.7k matches) | **310.3 req/s** | 99.8 ms | 137.8 ms | 161.8 ms | 851% / 929% | 2,505 MB / 2,347 MB | 0% |
-| **Heavy aggregations** (`terms` + nested `avg` + `min`/`max`/`sum` + `date_histogram`, 1.25M matched docs, 16 conns, 10s) | **264.9 req/s** | 62.8 ms | 89.1 ms | 102.7 ms | 907% / 921% | 2,351 MB / 2,233 MB | 0% |
-| **Point lookup** (`GET /bench/_doc/9500000`, 128 conns, 10s, min: 22.4 µs) | **158,622 req/s** | 0.58 ms | 1.74 ms | 4.72 ms | 613% / 902% | 2,234 MB / 1,650 MB | 0% |
-| **Mixed read + write storm** (32 `_search` readers + 8 `PUT _doc` writers + `_refresh`/1s, 10s) | **292.5 read/s** + **11,388 upserts** | 105.1 ms | 151.2 ms | 176.1 ms | 812% / 923% | 1,749 MB / 1,752 MB | 0% |
+| **Bulk ingest** (`_source: true`, 400 × 25k NDJSON, 2.08 GB, `refresh=false` + `_refresh`) | **238,131 docs/s** (42.0 s) | — | — | — | 342% / 480% | 2,436 MB / 2,436 MB | 0 |
+| **Bulk ingest** (`_source.enabled: false`, same 10M NDJSON) | **231,460 docs/s** (43.2 s) | — | — | — | 338% / 457% | 1,941 MB / 1,941 MB | 0 |
+| **Full-text + filter + sort (uncached)** (`bool` `match` AND + `term` + `range` + `sort price desc`, 32 conns, 10s, gzip response) | **306.1 req/s** | 100.9 ms | 138.8 ms | 157.1 ms | 860% / 948% | 2,852 MB / 2,805 MB | 0% |
+| **Full-text + filter + sort (cached)** (same query, `QueryCache` enabled, 32 conns, 10s) | **155,770 req/s** | 0.11 ms | 0.43 ms | 1.67 ms | 426% / 516% | 2,104 MB / 2,104 MB | 0% |
+| **Heavy aggregations (uncached)** (`terms` + nested `avg` + `min`/`max`/`sum` + `date_histogram`, 1.25M matched, 16 conns, 10s) | **254.2 req/s** | 66.3 ms | 93.0 ms | 124.9 ms | 919% / 943% | 2,796 MB / 2,767 MB | 0% |
+| **Heavy aggregations (cached)** (same aggs, `QueryCache` enabled, 16 conns, 10s) | **127,634 req/s** | 0.10 ms | 0.24 ms | 0.51 ms | 453% / 496% | 2,104 MB / 2,104 MB | 0% |
+| **Point lookup** (`GET /bench/_doc/9500000`, 128 conns, 10s) | **149,385 req/s** | 0.69 ms | 1.78 ms | 3.36 ms | 687% / 902% | 2,767 MB / 2,173 MB | 0% |
+| **Mixed read + write storm** (32 uncached `_search` readers + 8 `PUT _doc` writers + `_refresh`/1s, 10s) | **279.2 read/s** + **9,042 upserts** | 109.8 ms | 161.5 ms | 210.1 ms | 788% / 939% | 2,231 MB / 2,231 MB | 0% |
 
 ## Adding persistence (WAL + snapshots / MmapDirectory)
 
