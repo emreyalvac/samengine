@@ -1029,7 +1029,7 @@ pub fn execute_search_compact_json(
 }
 
 #[inline]
-fn write_json_str(out: &mut Vec<u8>, s: &str) {
+pub fn write_json_str(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
     let bytes = s.as_bytes();
     let mut start = 0;

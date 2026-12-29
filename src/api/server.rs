@@ -260,49 +260,62 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
                         let mut authorization: Option<String> = None;
                         let mut x_api_key: Option<String> = None;
 
+                        let auth_enabled = router.auth().is_enabled();
                         for h in req.headers.iter() {
-                            if h.name.eq_ignore_ascii_case("content-length") {
-                                if let Ok(s) = std::str::from_utf8(h.value) {
-                                    content_length = s.trim().parse::<usize>().ok();
-                                }
-                            } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-                                if let Ok(s) = std::str::from_utf8(h.value) {
-                                    if s.to_ascii_lowercase().contains("chunked") {
-                                        is_chunked = true;
+                            match h.name.len() {
+                                6 if h.name.eq_ignore_ascii_case("expect") => {
+                                    if let Ok(s) = std::str::from_utf8(h.value) {
+                                        if s.eq_ignore_ascii_case("100-continue") {
+                                            expect_100 = true;
+                                        }
                                     }
                                 }
-                            } else if h.name.eq_ignore_ascii_case("connection") {
-                                if let Ok(s) = std::str::from_utf8(h.value) {
-                                    let low = s.to_ascii_lowercase();
-                                    if low.contains("close") {
-                                        conn_close = true;
-                                    }
-                                    if low.contains("keep-alive") {
-                                        conn_keep_alive = true;
+                                9 if auth_enabled && h.name.eq_ignore_ascii_case("x-api-key") => {
+                                    if let Ok(s) = std::str::from_utf8(h.value) {
+                                        x_api_key = Some(s.to_string());
                                     }
                                 }
-                            } else if h.name.eq_ignore_ascii_case("expect") {
-                                if let Ok(s) = std::str::from_utf8(h.value) {
-                                    if s.eq_ignore_ascii_case("100-continue") {
-                                        expect_100 = true;
+                                10 if h.name.eq_ignore_ascii_case("connection") => {
+                                    if let Ok(s) = std::str::from_utf8(h.value) {
+                                        let low = s.to_ascii_lowercase();
+                                        if low.contains("close") {
+                                            conn_close = true;
+                                        }
+                                        if low.contains("keep-alive") {
+                                            conn_keep_alive = true;
+                                        }
                                     }
                                 }
-                            } else if h.name.eq_ignore_ascii_case("content-encoding") {
-                                if let Ok(s) = std::str::from_utf8(h.value) {
-                                    req_encoding = parse_content_encoding(s);
+                                13 if auth_enabled
+                                    && h.name.eq_ignore_ascii_case("authorization") =>
+                                {
+                                    if let Ok(s) = std::str::from_utf8(h.value) {
+                                        authorization = Some(s.to_string());
+                                    }
                                 }
-                            } else if h.name.eq_ignore_ascii_case("accept-encoding") {
-                                if let Ok(s) = std::str::from_utf8(h.value) {
-                                    resp_encoding = negotiate_accept_encoding(s);
+                                14 if h.name.eq_ignore_ascii_case("content-length") => {
+                                    if let Ok(s) = std::str::from_utf8(h.value) {
+                                        content_length = s.trim().parse::<usize>().ok();
+                                    }
                                 }
-                            } else if h.name.eq_ignore_ascii_case("authorization") {
-                                if let Ok(s) = std::str::from_utf8(h.value) {
-                                    authorization = Some(s.to_string());
+                                15 if h.name.eq_ignore_ascii_case("accept-encoding") => {
+                                    if let Ok(s) = std::str::from_utf8(h.value) {
+                                        resp_encoding = negotiate_accept_encoding(s);
+                                    }
                                 }
-                            } else if h.name.eq_ignore_ascii_case("x-api-key") {
-                                if let Ok(s) = std::str::from_utf8(h.value) {
-                                    x_api_key = Some(s.to_string());
+                                16 if h.name.eq_ignore_ascii_case("content-encoding") => {
+                                    if let Ok(s) = std::str::from_utf8(h.value) {
+                                        req_encoding = parse_content_encoding(s);
+                                    }
                                 }
+                                17 if h.name.eq_ignore_ascii_case("transfer-encoding") => {
+                                    if let Ok(s) = std::str::from_utf8(h.value) {
+                                        if s.to_ascii_lowercase().contains("chunked") {
+                                            is_chunked = true;
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
 

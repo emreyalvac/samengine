@@ -265,11 +265,54 @@ pub fn update_doc_with_id(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 /// `GET /{index}/_doc/{id}`
 pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
-    let id = req.param("id").unwrap_or_default().to_string();
+    let id = req.param("id").unwrap_or_default();
     let managed = req.engine.get_index(index)?;
-    let concrete_name = managed.name.clone();
+    let concrete_name = &managed.name;
+
+    // Fast path for compact responses (`?pretty=false`): splice raw stored `_source` JSON
+    // directly into the response buffer without parsing or re-serializing `serde_json::Value`.
+    if !req.pretty {
+        let found = match managed.runtime_if_ready()? {
+            Some(rt) => rt.get_doc_raw_with_meta(id)?,
+            None => None,
+        };
+        let mut ibuf = itoa::Buffer::new();
+        match found {
+            Some((raw_opt, meta)) => {
+                let extra = raw_opt.as_ref().map_or(0, |s| s.len() + 12);
+                let mut out = Vec::with_capacity(140 + concrete_name.len() + id.len() + extra);
+                out.extend_from_slice(b"{\"_index\":");
+                crate::dsl::write_json_str(&mut out, concrete_name);
+                out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
+                crate::dsl::write_json_str(&mut out, id);
+                out.extend_from_slice(b",\"_version\":");
+                out.extend_from_slice(ibuf.format(meta.version).as_bytes());
+                out.extend_from_slice(b",\"_seq_no\":");
+                out.extend_from_slice(ibuf.format(meta.seq_no).as_bytes());
+                out.extend_from_slice(b",\"_primary_term\":");
+                out.extend_from_slice(ibuf.format(meta.primary_term).as_bytes());
+                out.extend_from_slice(b",\"found\":true");
+                if let Some(raw) = raw_opt {
+                    out.extend_from_slice(b",\"_source\":");
+                    out.extend_from_slice(raw.trim().as_bytes());
+                }
+                out.push(b'}');
+                return Ok(ApiResponse::raw_json(StatusCode::OK, out));
+            }
+            None => {
+                let mut out = Vec::with_capacity(96 + concrete_name.len() + id.len());
+                out.extend_from_slice(b"{\"_index\":");
+                crate::dsl::write_json_str(&mut out, concrete_name);
+                out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
+                crate::dsl::write_json_str(&mut out, id);
+                out.extend_from_slice(b",\"found\":false}");
+                return Ok(ApiResponse::raw_json(StatusCode::NOT_FOUND, out));
+            }
+        }
+    }
+
     let found = match managed.runtime_if_ready()? {
-        Some(rt) => rt.get_doc_with_meta(&id)?,
+        Some(rt) => rt.get_doc_with_meta(id)?,
         None => None,
     };
 
@@ -277,9 +320,9 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
         Some((src_opt, meta)) => Ok(req.json_status(
             StatusCode::OK,
             &GetDocResponse {
-                _index: concrete_name,
+                _index: concrete_name.clone(),
                 _type: "_doc".to_string(),
-                _id: id,
+                _id: id.to_string(),
                 _version: Some(meta.version),
                 _seq_no: Some(meta.seq_no),
                 _primary_term: Some(meta.primary_term),
@@ -290,9 +333,9 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
         None => Ok(req.json_status(
             StatusCode::NOT_FOUND,
             &GetDocResponse {
-                _index: concrete_name,
+                _index: concrete_name.clone(),
                 _type: "_doc".to_string(),
-                _id: id,
+                _id: id.to_string(),
                 _version: None,
                 _seq_no: None,
                 _primary_term: None,
@@ -465,24 +508,26 @@ pub fn execute_cached_search_response(
 
     let matched_indices = req.engine.resolve_indices(pattern)?;
     let mut runtimes = Vec::with_capacity(matched_indices.len());
-    let mut generations: Vec<(String, u64)> = Vec::with_capacity(matched_indices.len());
     for idx in &matched_indices {
         if let Some(rt) = idx.runtime_if_ready()? {
-            generations.push((rt.name.clone(), rt.reader_generation()));
             runtimes.push(rt);
         }
     }
 
     let cache = &req.engine.query_cache;
     let can_cache = !runtimes.is_empty() && cache.is_cacheable(req.body);
-    let cache_hash = if can_cache {
-        let h = QueryCache::compute_key_hash(pattern, &generations, req.body, flags);
-        if let Some(cached) = cache.get(h, pattern, &generations, req.body, flags) {
+    let (generations, cache_hash) = if can_cache {
+        let mut gens: Vec<(String, u64)> = Vec::with_capacity(runtimes.len());
+        for rt in &runtimes {
+            gens.push((rt.name.clone(), rt.reader_generation()));
+        }
+        let h = QueryCache::compute_key_hash(pattern, &gens, req.body, flags);
+        if let Some(cached) = cache.get(h, pattern, &gens, req.body, flags) {
             return Ok(ApiResponse::raw_json(StatusCode::OK, (*cached).clone()));
         }
-        Some(h)
+        (gens, Some(h))
     } else {
-        None
+        (Vec::new(), None)
     };
 
     let body_val: Option<Value> = if req.body.is_empty() || simd::is_all_ascii_whitespace(req.body)

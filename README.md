@@ -182,14 +182,14 @@ Measured on Apple M4 (10 cores / 1000% CPU max, 16 GB RAM), `--release` build (`
 
 | Stage (`doc_count = 10,000,000`) | Throughput | p50 | p95 | p99 | CPU (Avg / Peak) | RSS (Peak / End) | Errors |
 |---|---:|---:|---:|---:|---|---|---:|
-| **Bulk ingest** (`_source: true`, 400 × 25k NDJSON, 2.08 GB, `refresh=false` + `_refresh`) | **238,131 docs/s** (42.0 s) | — | — | — | 342% / 480% | 2,436 MB / 2,436 MB | 0 |
+| **Bulk ingest** (`_source: true`, 400 × 25k NDJSON, 2.08 GB, `refresh=false` + `_refresh`) | **241,474 docs/s** (41.4 s) | — | — | — | 345% / 478% | 2,234 MB / 2,073 MB | 0 |
 | **Bulk ingest** (`_source.enabled: false`, same 10M NDJSON) | **231,460 docs/s** (43.2 s) | — | — | — | 338% / 457% | 1,941 MB / 1,941 MB | 0 |
-| **Full-text + filter + sort (uncached)** (`bool` `match` AND + `term` + `range` + `sort price desc`, 32 conns, 10s, gzip response) | **306.1 req/s** | 100.9 ms | 138.8 ms | 157.1 ms | 860% / 948% | 2,852 MB / 2,805 MB | 0% |
+| **Full-text + filter + sort (uncached)** (`bool` `match` AND + `term` + `range` + `sort price desc`, 32 conns, 10s) | **310.0 req/s** | 98.9 ms | 136.8 ms | 152.6 ms | 874% / 968% | 2,705 MB / 2,705 MB | 0% |
 | **Full-text + filter + sort (cached)** (same query, `QueryCache` enabled, 32 conns, 10s) | **155,770 req/s** | 0.11 ms | 0.43 ms | 1.67 ms | 426% / 516% | 2,104 MB / 2,104 MB | 0% |
-| **Heavy aggregations (uncached)** (`terms` + nested `avg` + `min`/`max`/`sum` + `date_histogram`, 1.25M matched, 16 conns, 10s) | **254.2 req/s** | 66.3 ms | 93.0 ms | 124.9 ms | 919% / 943% | 2,796 MB / 2,767 MB | 0% |
+| **Heavy aggregations (uncached)** (`terms` + nested `avg` + `min`/`max`/`sum` + `date_histogram`, 1.25M matched, 16 conns, 10s) | **253.0 req/s** | 65.4 ms | 94.9 ms | 114.4 ms | 910% / 977% | 2,613 MB / 1,983 MB | 0% |
 | **Heavy aggregations (cached)** (same aggs, `QueryCache` enabled, 16 conns, 10s) | **127,634 req/s** | 0.10 ms | 0.24 ms | 0.51 ms | 453% / 496% | 2,104 MB / 2,104 MB | 0% |
-| **Point lookup** (`GET /bench/_doc/9500000`, 128 conns, 10s) | **149,385 req/s** | 0.69 ms | 1.78 ms | 3.36 ms | 687% / 902% | 2,767 MB / 2,173 MB | 0% |
-| **Mixed read + write storm** (32 uncached `_search` readers + 8 `PUT _doc` writers + `_refresh`/1s, 10s) | **279.2 read/s** + **9,042 upserts** | 109.8 ms | 161.5 ms | 210.1 ms | 788% / 939% | 2,231 MB / 2,231 MB | 0% |
+| **Point lookup** (`GET /bench/_doc/9500000`, 128 conns, 10s) | **159,933 req/s** | 0.63 ms | 1.67 ms | 3.38 ms | 674% / 934% | 1,984 MB / 1,966 MB | 0% |
+| **Mixed read + write storm** (32 uncached `_search` readers + 8 `PUT _doc` writers + `_refresh`/1s, 10s) | **297.1 read/s** + **12,391 upserts** | 103.5 ms | 147.4 ms | 171.5 ms | 824% / 969% | 2,012 MB / 2,012 MB | 0% |
 
 ## Adding persistence (WAL + snapshots / MmapDirectory)
 

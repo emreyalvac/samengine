@@ -1,11 +1,12 @@
 use std::fmt::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use http::StatusCode;
 
 use crate::engine::Engine;
 
+const NUM_SHARDS: usize = 32;
 const NUM_ROUTES: usize = 7;
 const NUM_STATUS_CLASSES: usize = 3;
 
@@ -49,14 +50,46 @@ const ROUTE_LABELS: [&str; NUM_ROUTES] = [
 
 const STATUS_LABELS: [&str; NUM_STATUS_CLASSES] = ["2xx", "4xx", "5xx"];
 
-/// Lock-free Prometheus metrics collector using fixed atomic arrays (zero allocations per request).
-pub struct MetricsRegistry {
-    start_time: Instant,
-    inflight: AtomicU64,
+static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_SHARD_IDX: usize = NEXT_THREAD_SHARD.fetch_add(1, Ordering::Relaxed) & (NUM_SHARDS - 1);
+}
+
+#[inline]
+fn current_shard_idx() -> usize {
+    THREAD_SHARD_IDX.with(|&idx| idx)
+}
+
+/// 128-byte cache-line-aligned per-worker shard (eliminates cross-core false sharing on both
+/// Apple Silicon 128B cache lines and x86_64 64B cache lines).
+#[repr(align(128))]
+struct MetricShard {
+    inflight: AtomicI64,
     requests: [[AtomicU64; NUM_STATUS_CLASSES]; NUM_ROUTES],
     hist_buckets: [AtomicU64; 14],
     duration_sum_us: AtomicU64,
     duration_count: AtomicU64,
+}
+
+impl MetricShard {
+    fn new() -> Self {
+        Self {
+            inflight: AtomicI64::new(0),
+            requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            hist_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            duration_sum_us: AtomicU64::new(0),
+            duration_count: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free, cache-line-sharded Prometheus metrics collector.
+/// Each worker thread writes exclusively to its own 128-byte-aligned shard (zero cross-core
+/// atomic contention on the hot path); shards are aggregated only when `/_metrics` is scraped.
+pub struct MetricsRegistry {
+    start_time: Instant,
+    shards: Box<[MetricShard; NUM_SHARDS]>,
 }
 
 impl Default for MetricsRegistry {
@@ -69,26 +102,27 @@ impl MetricsRegistry {
     pub fn new() -> Self {
         Self {
             start_time: Instant::now(),
-            inflight: AtomicU64::new(0),
-            requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
-            hist_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            duration_sum_us: AtomicU64::new(0),
-            duration_count: AtomicU64::new(0),
+            shards: Box::new(std::array::from_fn(|_| MetricShard::new())),
         }
     }
 
     #[inline]
     pub fn inc_inflight(&self) {
-        self.inflight.fetch_add(1, Ordering::Relaxed);
+        self.shards[current_shard_idx()]
+            .inflight
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn dec_inflight(&self) {
-        self.inflight.fetch_sub(1, Ordering::Relaxed);
+        self.shards[current_shard_idx()]
+            .inflight
+            .fetch_sub(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn record(&self, route: MetricRoute, status: StatusCode, elapsed: Duration) {
+        let shard = &self.shards[current_shard_idx()];
         let sc = status.as_u16();
         let status_idx = if sc >= 500 {
             2
@@ -97,11 +131,11 @@ impl MetricsRegistry {
         } else {
             0
         };
-        self.requests[route as usize][status_idx].fetch_add(1, Ordering::Relaxed);
+        shard.requests[route as usize][status_idx].fetch_add(1, Ordering::Relaxed);
 
         let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        self.duration_sum_us.fetch_add(us, Ordering::Relaxed);
-        self.duration_count.fetch_add(1, Ordering::Relaxed);
+        shard.duration_sum_us.fetch_add(us, Ordering::Relaxed);
+        shard.duration_count.fetch_add(1, Ordering::Relaxed);
 
         let mut bucket_idx = HIST_BOUNDS_US.len();
         for (i, &bound) in HIST_BOUNDS_US.iter().enumerate() {
@@ -110,7 +144,7 @@ impl MetricsRegistry {
                 break;
             }
         }
-        self.hist_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
+        shard.hist_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn render_prometheus(&self, engine: &Engine) -> String {
@@ -130,16 +164,32 @@ impl MetricsRegistry {
             let _ = writeln!(out, "sam_process_resident_memory_bytes {}", rss);
         }
 
+        let mut inflight_sum = 0i64;
+        let mut req_totals = [[0u64; NUM_STATUS_CLASSES]; NUM_ROUTES];
+        let mut bucket_totals = [0u64; 14];
+        let mut duration_sum_us = 0u64;
+        let mut duration_count = 0u64;
+
+        for shard in self.shards.iter() {
+            inflight_sum += shard.inflight.load(Ordering::Relaxed);
+            for r in 0..NUM_ROUTES {
+                for s in 0..NUM_STATUS_CLASSES {
+                    req_totals[r][s] += shard.requests[r][s].load(Ordering::Relaxed);
+                }
+            }
+            for b in 0..14 {
+                bucket_totals[b] += shard.hist_buckets[b].load(Ordering::Relaxed);
+            }
+            duration_sum_us += shard.duration_sum_us.load(Ordering::Relaxed);
+            duration_count += shard.duration_count.load(Ordering::Relaxed);
+        }
+
         let _ = writeln!(
             out,
             "# HELP sam_http_inflight_requests Current number of in-flight HTTP requests."
         );
         let _ = writeln!(out, "# TYPE sam_http_inflight_requests gauge");
-        let _ = writeln!(
-            out,
-            "sam_http_inflight_requests {}",
-            self.inflight.load(Ordering::Relaxed)
-        );
+        let _ = writeln!(out, "sam_http_inflight_requests {}", inflight_sum.max(0));
 
         let _ = writeln!(
             out,
@@ -148,7 +198,7 @@ impl MetricsRegistry {
         let _ = writeln!(out, "# TYPE sam_http_requests_total counter");
         for (r_idx, r_label) in ROUTE_LABELS.iter().enumerate() {
             for (s_idx, s_label) in STATUS_LABELS.iter().enumerate() {
-                let count = self.requests[r_idx][s_idx].load(Ordering::Relaxed);
+                let count = req_totals[r_idx][s_idx];
                 if count > 0 {
                     let _ = writeln!(
                         out,
@@ -166,25 +216,25 @@ impl MetricsRegistry {
         let _ = writeln!(out, "# TYPE sam_http_request_duration_seconds histogram");
         let mut cumulative = 0u64;
         for (i, label) in HIST_LABELS.iter().enumerate() {
-            cumulative += self.hist_buckets[i].load(Ordering::Relaxed);
+            cumulative += bucket_totals[i];
             let _ = writeln!(
                 out,
                 "sam_http_request_duration_seconds_bucket{{le=\"{}\"}} {}",
                 label, cumulative
             );
         }
-        cumulative += self.hist_buckets[HIST_BOUNDS_US.len()].load(Ordering::Relaxed);
+        cumulative += bucket_totals[HIST_BOUNDS_US.len()];
         let _ = writeln!(
             out,
             "sam_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {}",
             cumulative
         );
-        let sum_secs = self.duration_sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let sum_secs = duration_sum_us as f64 / 1_000_000.0;
         let _ = writeln!(out, "sam_http_request_duration_seconds_sum {:.6}", sum_secs);
         let _ = writeln!(
             out,
             "sam_http_request_duration_seconds_count {}",
-            self.duration_count.load(Ordering::Relaxed)
+            duration_count
         );
 
         let _ = writeln!(out, "# HELP sam_query_cache_hits_total Query cache hits.");

@@ -152,9 +152,8 @@ impl IndexRuntime {
         self.reader.searcher().num_docs()
     }
 
-    /// Lock-free (writer-free) single-document lookup by `_id`.
-    /// Returns `Ok(None)` when the document does not exist or `_source` is disabled.
-    pub fn get_doc_source(&self, id: &str) -> EngineResult<Option<Value>> {
+    /// Lock-free (writer-free) raw `_source` JSON lookup by `_id` (zero JSON parsing).
+    pub fn get_doc_raw_source(&self, id: &str) -> EngineResult<Option<String>> {
         let Some(source_field) = self.handles.source_field else {
             return Ok(None);
         };
@@ -165,10 +164,7 @@ impl IndexRuntime {
                 .read()
                 .map_err(|_| EngineError::Internal("uncommitted_docs lock poisoned".to_string()))?;
             if let Some(entry) = pending.get(id) {
-                return match entry {
-                    Some(raw) => Ok(Some(crate::simd::parse_json_str(raw)?)),
-                    None => Ok(None),
-                };
+                return Ok(entry.clone());
             }
         }
 
@@ -182,10 +178,39 @@ impl IndexRuntime {
                 .get_first(source_field)
                 .and_then(|v| v.as_str())
             {
-                return Ok(Some(crate::simd::parse_json_str(raw)?));
+                return Ok(Some(raw.to_string()));
             }
         }
         Ok(None)
+    }
+
+    /// Returns `Some((raw_source_opt, meta))` without parsing `_source` into `serde_json::Value`.
+    pub fn get_doc_raw_with_meta(&self, id: &str) -> EngineResult<Option<(Option<String>, DocMeta)>> {
+        if !self.mapping.source_enabled {
+            let Some(meta) = self.doc_meta(id) else {
+                return Ok(None);
+            };
+            return Ok(Some((None, meta)));
+        }
+
+        let Some(raw) = self.get_doc_raw_source(id)? else {
+            return Ok(None);
+        };
+        let meta = self.doc_meta(id).unwrap_or(DocMeta {
+            version: 1,
+            seq_no: 0,
+            primary_term: 1,
+        });
+        Ok(Some((Some(raw), meta)))
+    }
+
+    /// Lock-free (writer-free) single-document lookup by `_id`.
+    /// Returns `Ok(None)` when the document does not exist or `_source` is disabled.
+    pub fn get_doc_source(&self, id: &str) -> EngineResult<Option<Value>> {
+        let Some(raw) = self.get_doc_raw_source(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::simd::parse_json_str(&raw)?))
     }
 
     /// Returns `Some((source_opt, meta))` if the document exists. When `_source.enabled == false`,
@@ -631,16 +656,30 @@ impl IndexRuntime {
             pending.clear();
         }
 
-        let segment_ids = self.index.searchable_segment_ids()?;
-        if segment_ids.len() > target {
+        // Retry cleanly if Tantivy's background merge policy concurrently claimed one of the
+        // listed segment IDs right before `writer.merge()` ran.
+        for attempt in 0..8 {
+            let segment_ids = self.index.searchable_segment_ids()?;
+            if segment_ids.len() <= target {
+                break;
+            }
             let merge_count = segment_ids.len() - target + 1;
             let to_merge = &segment_ids[..merge_count];
-            if to_merge.len() >= 2 {
-                writer
-                    .merge(to_merge)
-                    .wait()
-                    .map_err(|e| EngineError::Internal(format!("force merge failed: {e}")))?;
-                writer.commit()?;
+            if to_merge.len() < 2 {
+                break;
+            }
+            match writer.merge(to_merge).wait() {
+                Ok(_) => {
+                    writer.commit()?;
+                    break;
+                }
+                Err(tantivy::TantivyError::InvalidArgument(_)) if attempt + 1 < 8 => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => {
+                    return Err(EngineError::Internal(format!("force merge failed: {e}")));
+                }
             }
         }
 
