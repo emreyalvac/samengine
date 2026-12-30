@@ -985,61 +985,141 @@ pub fn build_tantivy_query(
             };
             let handle = runtime.handles.fields[field];
 
-            let (lower_val, lower_inc) = match (gte, gt) {
-                (Some(v), None) => (Some(v), true),
-                (None, Some(v)) => (Some(v), false),
-                _ => (None, false),
+            let lower_val = match (gte, gt) {
+                (Some(v), None) => Some((v, true)),
+                (None, Some(v)) => Some((v, false)),
+                _ => None,
             };
-            let (upper_val, upper_inc) = match (lte, lt) {
-                (Some(v), None) => (Some(v), true),
-                (None, Some(v)) => (Some(v), false),
-                _ => (None, false),
+            let upper_val = match (lte, lt) {
+                (Some(v), None) => Some((v, true)),
+                (None, Some(v)) => Some((v, false)),
+                _ => None,
             };
 
-            let value_type = match ftype {
-                FieldType::Long | FieldType::Integer => Type::I64,
-                FieldType::Float | FieldType::Double => Type::F64,
-                FieldType::Date => Type::Date,
-                FieldType::Keyword => Type::Str,
+            // Fast lazy columnar range query for numeric & date fast fields: avoids Tantivy's
+            // eager full-segment BitSet allocation and lets Intersection leapfrog inverted-index
+            // terms first, checking only surviving candidates in O(1)!
+            match ftype {
+                FieldType::Float | FieldType::Double => {
+                    let lower = match lower_val {
+                        Some((v, inc)) => {
+                            let n = parse_f64_value(v).ok_or_else(|| {
+                                EngineError::QueryParsing(format!(
+                                    "invalid float value [{v}] for field [{field}]"
+                                ))
+                            })?;
+                            if inc { Bound::Included(n) } else { Bound::Excluded(n) }
+                        }
+                        None => Bound::Unbounded,
+                    };
+                    let upper = match upper_val {
+                        Some((v, inc)) => {
+                            let n = parse_f64_value(v).ok_or_else(|| {
+                                EngineError::QueryParsing(format!(
+                                    "invalid float value [{v}] for field [{field}]"
+                                ))
+                            })?;
+                            if inc { Bound::Included(n) } else { Bound::Excluded(n) }
+                        }
+                        None => Bound::Unbounded,
+                    };
+                    let fq = FastRangeQuery::new(
+                        field.clone(),
+                        FastRangeSpec::F64 { lower, upper },
+                        boost.unwrap_or(1.0),
+                    );
+                    return Ok(Box::new(fq));
+                }
+                FieldType::Long | FieldType::Integer => {
+                    let lower = match lower_val {
+                        Some((v, inc)) => {
+                            let n = parse_i64_value(v).ok_or_else(|| {
+                                EngineError::QueryParsing(format!(
+                                    "invalid integer value [{v}] for field [{field}]"
+                                ))
+                            })?;
+                            if inc { Bound::Included(n) } else { Bound::Excluded(n) }
+                        }
+                        None => Bound::Unbounded,
+                    };
+                    let upper = match upper_val {
+                        Some((v, inc)) => {
+                            let n = parse_i64_value(v).ok_or_else(|| {
+                                EngineError::QueryParsing(format!(
+                                    "invalid integer value [{v}] for field [{field}]"
+                                ))
+                            })?;
+                            if inc { Bound::Included(n) } else { Bound::Excluded(n) }
+                        }
+                        None => Bound::Unbounded,
+                    };
+                    let fq = FastRangeQuery::new(
+                        field.clone(),
+                        FastRangeSpec::I64 { lower, upper },
+                        boost.unwrap_or(1.0),
+                    );
+                    return Ok(Box::new(fq));
+                }
+                FieldType::Date => {
+                    let lower = match lower_val {
+                        Some((v, inc)) => {
+                            let dt = parse_date_value(v).ok_or_else(|| {
+                                EngineError::QueryParsing(format!(
+                                    "invalid date value [{v}] for field [{field}]"
+                                ))
+                            })?;
+                            if inc { Bound::Included(dt) } else { Bound::Excluded(dt) }
+                        }
+                        None => Bound::Unbounded,
+                    };
+                    let upper = match upper_val {
+                        Some((v, inc)) => {
+                            let dt = parse_date_value(v).ok_or_else(|| {
+                                EngineError::QueryParsing(format!(
+                                    "invalid date value [{v}] for field [{field}]"
+                                ))
+                            })?;
+                            if inc { Bound::Included(dt) } else { Bound::Excluded(dt) }
+                        }
+                        None => Bound::Unbounded,
+                    };
+                    let fq = FastRangeQuery::new(
+                        field.clone(),
+                        FastRangeSpec::Date { lower, upper },
+                        boost.unwrap_or(1.0),
+                    );
+                    return Ok(Box::new(fq));
+                }
+                FieldType::Keyword => {
+                    let lower_bound = match lower_val {
+                        Some((v, inc)) => {
+                            let t = value_to_term(handle, field, ftype, v)?;
+                            if inc { Bound::Included(t) } else { Bound::Excluded(t) }
+                        }
+                        None => Bound::Unbounded,
+                    };
+                    let upper_bound = match upper_val {
+                        Some((v, inc)) => {
+                            let t = value_to_term(handle, field, ftype, v)?;
+                            if inc { Bound::Included(t) } else { Bound::Excluded(t) }
+                        }
+                        None => Bound::Unbounded,
+                    };
+                    let rq: Box<dyn Query> = Box::new(RangeQuery::new_term_bounds(
+                        field.clone(),
+                        Type::Str,
+                        &lower_bound,
+                        &upper_bound,
+                    ));
+                    return Ok(apply_boost(rq, *boost));
+                }
                 FieldType::Text | FieldType::Boolean => {
                     return Err(EngineError::IllegalArgument(format!(
                         "[range] query is not supported on field [{field}] of type [{}]",
                         ftype.as_str()
                     )));
                 }
-            };
-
-            let lower_bound = match lower_val {
-                Some(v) => {
-                    let t = value_to_term(handle, field, ftype, v)?;
-                    if lower_inc {
-                        Bound::Included(t)
-                    } else {
-                        Bound::Excluded(t)
-                    }
-                }
-                None => Bound::Unbounded,
-            };
-
-            let upper_bound = match upper_val {
-                Some(v) => {
-                    let t = value_to_term(handle, field, ftype, v)?;
-                    if upper_inc {
-                        Bound::Included(t)
-                    } else {
-                        Bound::Excluded(t)
-                    }
-                }
-                None => Bound::Unbounded,
-            };
-
-            let rq: Box<dyn Query> = Box::new(RangeQuery::new_term_bounds(
-                field.clone(),
-                value_type,
-                &lower_bound,
-                &upper_bound,
-            ));
-            Ok(apply_boost(rq, *boost))
+            }
         }
 
         QueryNode::Bool {
@@ -1070,14 +1150,48 @@ pub fn build_tantivy_query(
             }
 
             let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            let mut fast_range_filters: Vec<(String, FastRangeSpec)> = Vec::new();
 
             for q in must {
-                clauses.push((Occur::Must, build_tantivy_query(q, runtime)?));
+                push_flattened_must(q, runtime, false, &mut clauses, &mut fast_range_filters)?;
             }
-            for q in filter {
-                let inner = build_tantivy_query(q, runtime)?;
-                clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(inner, 0.0))));
+
+            if !filter.is_empty() {
+                if runtime.filter_cache.is_enabled() {
+                    if let Some(cache_key) = canonical_filter_key(filter) {
+                        let filter_q = build_filter_conjunction(filter, runtime)?;
+                        clauses.push((
+                            Occur::Must,
+                            Box::new(CachedSegmentFilterQuery::new(
+                                cache_key,
+                                filter_q,
+                                std::sync::Arc::clone(&runtime.filter_cache),
+                            )),
+                        ));
+                    } else {
+                        for q in filter {
+                            push_flattened_must(
+                                q,
+                                runtime,
+                                true,
+                                &mut clauses,
+                                &mut fast_range_filters,
+                            )?;
+                        }
+                    }
+                } else {
+                    for q in filter {
+                        push_flattened_must(
+                            q,
+                            runtime,
+                            true,
+                            &mut clauses,
+                            &mut fast_range_filters,
+                        )?;
+                    }
+                }
             }
+
             for q in must_not {
                 clauses.push((Occur::MustNot, build_tantivy_query(q, runtime)?));
             }
@@ -1117,16 +1231,37 @@ pub fn build_tantivy_query(
                 }
             }
 
-            // In ES, a bool query containing only `must_not` matches all docs that don't match must_not.
-            if must.is_empty() && filter.is_empty() && should.is_empty() && !must_not.is_empty() {
+            // In ES, a bool query containing only `must_not` (or only fast range filters) starts
+            // from AllQuery before applying post-filters / exclusions.
+            if clauses.is_empty() && !fast_range_filters.is_empty() {
+                let inner: Box<dyn Query> = Box::new(ConstScoreQuery::new(Box::new(AllQuery), 0.0));
+                let fq: Box<dyn Query> = Box::new(FastFilterQuery::new(inner, fast_range_filters));
+                return Ok(apply_boost(fq, *boost));
+            }
+
+            if must.is_empty()
+                && filter.is_empty()
+                && should.is_empty()
+                && !must_not.is_empty()
+            {
                 clauses.push((
                     Occur::Must,
                     Box::new(ConstScoreQuery::new(Box::new(AllQuery), 0.0)),
                 ));
             }
 
-            let bq = BooleanQuery::new(clauses);
-            Ok(apply_boost(Box::new(bq), *boost))
+            let inner: Box<dyn Query> = if clauses.len() == 1 && clauses[0].0 == Occur::Must {
+                clauses.into_iter().next().unwrap().1
+            } else {
+                Box::new(BooleanQuery::new(clauses))
+            };
+
+            let wrapped = if fast_range_filters.is_empty() {
+                inner
+            } else {
+                Box::new(FastFilterQuery::new(inner, fast_range_filters))
+            };
+            Ok(apply_boost(wrapped, *boost))
         }
 
         QueryNode::Nested { query } => build_tantivy_query(query, runtime),
@@ -1532,5 +1667,929 @@ impl DocSet for MinShouldMatchScorer {
 impl Scorer for MinShouldMatchScorer {
     fn score(&mut self) -> Score {
         self.current_score
+    }
+}
+
+/// Flattens conjunction clauses (`match` with `operator: and`, filter `term` with `Basic`
+/// postings, and post-intersection columnar `FastRangeSpec` predicates) so Tantivy's inverted-index
+/// `Intersection` runs ONLY on posting lists and probes columnar range fields ONLY for surviving
+/// candidate docs!
+fn push_flattened_must(
+    node: &QueryNode,
+    runtime: &IndexRuntime,
+    is_filter: bool,
+    clauses: &mut Vec<(Occur, Box<dyn Query>)>,
+    fast_range_filters: &mut Vec<(String, FastRangeSpec)>,
+) -> EngineResult<()> {
+    match node {
+        QueryNode::Match {
+            field,
+            query,
+            operator: MatchOperator::And,
+            boost: None,
+        } if field != "_id" => {
+            let Some(ftype) = lookup_field_type_opt(runtime, field)? else {
+                clauses.push((Occur::Must, Box::new(EmptyQuery)));
+                return Ok(());
+            };
+            if ftype == FieldType::Text {
+                let handle = runtime.handles.fields[field];
+                let query_text = scalar_to_string(query)?;
+                let tokens = tokenize_text(runtime, handle, &query_text)?;
+                if tokens.is_empty() {
+                    clauses.push((Occur::Must, Box::new(EmptyQuery)));
+                    return Ok(());
+                }
+                let rec_opt = if is_filter {
+                    IndexRecordOption::Basic
+                } else {
+                    IndexRecordOption::WithFreqs
+                };
+                for tok in tokens {
+                    let tq: Box<dyn Query> =
+                        Box::new(TermQuery::new(Term::from_field_text(handle, &tok), rec_opt));
+                    if is_filter {
+                        clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(tq, 0.0))));
+                    } else {
+                        clauses.push((Occur::Must, tq));
+                    }
+                }
+                return Ok(());
+            }
+        }
+        QueryNode::Term { field, value, .. } if is_filter => {
+            if field == "_id" {
+                let s = scalar_to_string(value)?;
+                let term = Term::from_field_text(runtime.handles.id_field, &s);
+                let tq: Box<dyn Query> = Box::new(TermQuery::new(term, IndexRecordOption::Basic));
+                clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(tq, 0.0))));
+                return Ok(());
+            }
+            let Some(ftype) = lookup_field_type_opt(runtime, field)? else {
+                clauses.push((Occur::Must, Box::new(EmptyQuery)));
+                return Ok(());
+            };
+            let handle = runtime.handles.fields[field];
+            let term = value_to_term(handle, field, ftype, value)?;
+            let tq: Box<dyn Query> = Box::new(TermQuery::new(term, IndexRecordOption::Basic));
+            clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(tq, 0.0))));
+            return Ok(());
+        }
+        QueryNode::Range {
+            field,
+            gt,
+            gte,
+            lt,
+            lte,
+            ..
+        } if is_filter => {
+            if let Some(spec) = try_build_fast_range_spec(runtime, field, gt, gte, lt, lte)? {
+                fast_range_filters.push((field.clone(), spec));
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+
+    let inner = build_tantivy_query(node, runtime)?;
+    if is_filter {
+        clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(inner, 0.0))));
+    } else {
+        clauses.push((Occur::Must, inner));
+    }
+    Ok(())
+}
+
+fn try_build_fast_range_spec(
+    runtime: &IndexRuntime,
+    field: &str,
+    gt: &Option<Value>,
+    gte: &Option<Value>,
+    lt: &Option<Value>,
+    lte: &Option<Value>,
+) -> EngineResult<Option<FastRangeSpec>> {
+    let Some(ftype) = lookup_field_type_opt(runtime, field)? else {
+        return Ok(None);
+    };
+    let lower_val = match (gte, gt) {
+        (Some(v), None) => Some((v, true)),
+        (None, Some(v)) => Some((v, false)),
+        _ => None,
+    };
+    let upper_val = match (lte, lt) {
+        (Some(v), None) => Some((v, true)),
+        (None, Some(v)) => Some((v, false)),
+        _ => None,
+    };
+    match ftype {
+        FieldType::Float | FieldType::Double => {
+            let lower = match lower_val {
+                Some((v, inc)) => {
+                    let n = parse_f64_value(v).ok_or_else(|| {
+                        EngineError::QueryParsing(format!(
+                            "invalid float value [{v}] for field [{field}]"
+                        ))
+                    })?;
+                    if inc { Bound::Included(n) } else { Bound::Excluded(n) }
+                }
+                None => Bound::Unbounded,
+            };
+            let upper = match upper_val {
+                Some((v, inc)) => {
+                    let n = parse_f64_value(v).ok_or_else(|| {
+                        EngineError::QueryParsing(format!(
+                            "invalid float value [{v}] for field [{field}]"
+                        ))
+                    })?;
+                    if inc { Bound::Included(n) } else { Bound::Excluded(n) }
+                }
+                None => Bound::Unbounded,
+            };
+            Ok(Some(FastRangeSpec::F64 { lower, upper }))
+        }
+        FieldType::Long | FieldType::Integer => {
+            let lower = match lower_val {
+                Some((v, inc)) => {
+                    let n = parse_i64_value(v).ok_or_else(|| {
+                        EngineError::QueryParsing(format!(
+                            "invalid integer value [{v}] for field [{field}]"
+                        ))
+                    })?;
+                    if inc { Bound::Included(n) } else { Bound::Excluded(n) }
+                }
+                None => Bound::Unbounded,
+            };
+            let upper = match upper_val {
+                Some((v, inc)) => {
+                    let n = parse_i64_value(v).ok_or_else(|| {
+                        EngineError::QueryParsing(format!(
+                            "invalid integer value [{v}] for field [{field}]"
+                        ))
+                    })?;
+                    if inc { Bound::Included(n) } else { Bound::Excluded(n) }
+                }
+                None => Bound::Unbounded,
+            };
+            Ok(Some(FastRangeSpec::I64 { lower, upper }))
+        }
+        FieldType::Date => {
+            let lower = match lower_val {
+                Some((v, inc)) => {
+                    let dt = parse_date_value(v).ok_or_else(|| {
+                        EngineError::QueryParsing(format!(
+                            "invalid date value [{v}] for field [{field}]"
+                        ))
+                    })?;
+                    if inc { Bound::Included(dt) } else { Bound::Excluded(dt) }
+                }
+                None => Bound::Unbounded,
+            };
+            let upper = match upper_val {
+                Some((v, inc)) => {
+                    let dt = parse_date_value(v).ok_or_else(|| {
+                        EngineError::QueryParsing(format!(
+                            "invalid date value [{v}] for field [{field}]"
+                        ))
+                    })?;
+                    if inc { Bound::Included(dt) } else { Bound::Excluded(dt) }
+                }
+                None => Bound::Unbounded,
+            };
+            Ok(Some(FastRangeSpec::Date { lower, upper }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Post-intersection columnar range filter query: drives iteration strictly from `inner`
+/// (inverted-index posting lists) and evaluates columnar range predicates in O(1) ONLY on docs
+/// that already matched `inner` (zero BitSet allocation, zero gap scanning!).
+#[derive(Debug)]
+struct FastFilterQuery {
+    inner: Box<dyn Query>,
+    filters: Vec<(String, FastRangeSpec)>,
+}
+
+impl FastFilterQuery {
+    fn new(inner: Box<dyn Query>, filters: Vec<(String, FastRangeSpec)>) -> Self {
+        Self { inner, filters }
+    }
+}
+
+impl Clone for FastFilterQuery {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.box_clone(),
+            filters: self.filters.clone(),
+        }
+    }
+}
+
+impl Query for FastFilterQuery {
+    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let inner_weight = self.inner.weight(enable_scoring)?;
+        Ok(Box::new(FastFilterWeight {
+            inner: inner_weight,
+            filters: self.filters.clone(),
+        }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.inner.query_terms(visitor);
+    }
+}
+
+struct FastFilterWeight {
+    inner: Box<dyn Weight>,
+    filters: Vec<(String, FastRangeSpec)>,
+}
+
+enum BoundPredicate {
+    F64 {
+        col: tantivy::columnar::Column<f64>,
+        single: bool,
+        lower: Bound<f64>,
+        upper: Bound<f64>,
+    },
+    I64 {
+        col: tantivy::columnar::Column<i64>,
+        single: bool,
+        lower: Bound<i64>,
+        upper: Bound<i64>,
+    },
+    Date {
+        col: tantivy::columnar::Column<tantivy::DateTime>,
+        single: bool,
+        lower: Bound<tantivy::DateTime>,
+        upper: Bound<tantivy::DateTime>,
+    },
+}
+
+impl BoundPredicate {
+    #[inline]
+    fn matches(&self, doc: DocId) -> bool {
+        match self {
+            BoundPredicate::F64 {
+                col,
+                single,
+                lower,
+                upper,
+            } => {
+                if *single {
+                    col.first(doc)
+                        .is_some_and(|v| val_in_bounds(v, lower, upper))
+                } else {
+                    col.values_for_doc(doc)
+                        .any(|v| val_in_bounds(v, lower, upper))
+                }
+            }
+            BoundPredicate::I64 {
+                col,
+                single,
+                lower,
+                upper,
+            } => {
+                if *single {
+                    col.first(doc)
+                        .is_some_and(|v| val_in_bounds(v, lower, upper))
+                } else {
+                    col.values_for_doc(doc)
+                        .any(|v| val_in_bounds(v, lower, upper))
+                }
+            }
+            BoundPredicate::Date {
+                col,
+                single,
+                lower,
+                upper,
+            } => {
+                if *single {
+                    col.first(doc)
+                        .is_some_and(|v| val_in_bounds(v, lower, upper))
+                } else {
+                    col.values_for_doc(doc)
+                        .any(|v| val_in_bounds(v, lower, upper))
+                }
+            }
+        }
+    }
+}
+
+impl Weight for FastFilterWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        let mut predicates = Vec::with_capacity(self.filters.len());
+        for (field, spec) in &self.filters {
+            match spec {
+                FastRangeSpec::F64 { lower, upper } => {
+                    let Some(col) = reader.fast_fields().f64(field).ok() else {
+                        return Ok(Box::new(tantivy::query::EmptyScorer));
+                    };
+                    if segment_disjoint(col.min_value(), col.max_value(), lower, upper) {
+                        return Ok(Box::new(tantivy::query::EmptyScorer));
+                    }
+                    let single = matches!(
+                        col.index.get_cardinality(),
+                        tantivy::columnar::Cardinality::Full
+                            | tantivy::columnar::Cardinality::Optional
+                    );
+                    predicates.push(BoundPredicate::F64 {
+                        col,
+                        single,
+                        lower: *lower,
+                        upper: *upper,
+                    });
+                }
+                FastRangeSpec::I64 { lower, upper } => {
+                    let Some(col) = reader.fast_fields().i64(field).ok() else {
+                        return Ok(Box::new(tantivy::query::EmptyScorer));
+                    };
+                    if segment_disjoint(col.min_value(), col.max_value(), lower, upper) {
+                        return Ok(Box::new(tantivy::query::EmptyScorer));
+                    }
+                    let single = matches!(
+                        col.index.get_cardinality(),
+                        tantivy::columnar::Cardinality::Full
+                            | tantivy::columnar::Cardinality::Optional
+                    );
+                    predicates.push(BoundPredicate::I64 {
+                        col,
+                        single,
+                        lower: *lower,
+                        upper: *upper,
+                    });
+                }
+                FastRangeSpec::Date { lower, upper } => {
+                    let Some(col) = reader.fast_fields().date(field).ok() else {
+                        return Ok(Box::new(tantivy::query::EmptyScorer));
+                    };
+                    if segment_disjoint(col.min_value(), col.max_value(), lower, upper) {
+                        return Ok(Box::new(tantivy::query::EmptyScorer));
+                    }
+                    let single = matches!(
+                        col.index.get_cardinality(),
+                        tantivy::columnar::Cardinality::Full
+                            | tantivy::columnar::Cardinality::Optional
+                    );
+                    predicates.push(BoundPredicate::Date {
+                        col,
+                        single,
+                        lower: *lower,
+                        upper: *upper,
+                    });
+                }
+            }
+        }
+
+        let inner_scorer = self.inner.scorer(reader, boost)?;
+        if inner_scorer.doc() == TERMINATED {
+            return Ok(Box::new(tantivy::query::EmptyScorer));
+        }
+        Ok(Box::new(FastFilterScorer::new(inner_scorer, predicates)))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        self.inner.explain(reader, doc)
+    }
+}
+
+struct FastFilterScorer {
+    inner: Box<dyn Scorer>,
+    predicates: Vec<BoundPredicate>,
+}
+
+impl FastFilterScorer {
+    fn new(mut inner: Box<dyn Scorer>, predicates: Vec<BoundPredicate>) -> Self {
+        let mut d = inner.doc();
+        while d != TERMINATED && !predicates.iter().all(|p| p.matches(d)) {
+            d = inner.advance();
+        }
+        Self { inner, predicates }
+    }
+}
+
+impl DocSet for FastFilterScorer {
+    #[inline]
+    fn advance(&mut self) -> DocId {
+        loop {
+            let d = self.inner.advance();
+            if d == TERMINATED || self.predicates.iter().all(|p| p.matches(d)) {
+                return d;
+            }
+        }
+    }
+
+    #[inline]
+    fn seek(&mut self, target: DocId) -> DocId {
+        let mut d = self.inner.seek(target);
+        while d != TERMINATED && !self.predicates.iter().all(|p| p.matches(d)) {
+            d = self.inner.advance();
+        }
+        d
+    }
+
+    #[inline]
+    fn doc(&self) -> DocId {
+        self.inner.doc()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> u32 {
+        self.inner.size_hint()
+    }
+}
+
+impl Scorer for FastFilterScorer {
+    #[inline]
+    fn score(&mut self) -> Score {
+        self.inner.score()
+    }
+}
+
+/// Builds a combined zero-score Tantivy query representing a `bool.filter` conjunction
+/// (using `FastFilterQuery` for numeric/date ranges so initial cache materialization is fast).
+fn build_filter_conjunction(
+    filters: &[QueryNode],
+    runtime: &IndexRuntime,
+) -> EngineResult<Box<dyn Query>> {
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    let mut fast_ranges: Vec<(String, FastRangeSpec)> = Vec::new();
+    for q in filters {
+        push_flattened_must(q, runtime, true, &mut clauses, &mut fast_ranges)?;
+    }
+
+    if clauses.is_empty() && !fast_ranges.is_empty() {
+        let inner: Box<dyn Query> = Box::new(ConstScoreQuery::new(Box::new(AllQuery), 0.0));
+        return Ok(Box::new(FastFilterQuery::new(inner, fast_ranges)));
+    }
+    if clauses.is_empty() {
+        return Ok(Box::new(ConstScoreQuery::new(Box::new(AllQuery), 0.0)));
+    }
+
+    let inner: Box<dyn Query> = if clauses.len() == 1 && clauses[0].0 == Occur::Must {
+        clauses.into_iter().next().unwrap().1
+    } else {
+        Box::new(BooleanQuery::new(clauses))
+    };
+
+    if fast_ranges.is_empty() {
+        Ok(inner)
+    } else {
+        Ok(Box::new(FastFilterQuery::new(inner, fast_ranges)))
+    }
+}
+
+/// Builds a deterministic cache key for a `bool.filter` clause list.
+/// Returns `None` if any clause contains relative `"now"` date-math so time-dependent filters are
+/// never cached across wall-clock time.
+fn canonical_filter_key(filters: &[QueryNode]) -> Option<String> {
+    let mut out = String::with_capacity(96);
+    for (i, node) in filters.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        write_canonical_node(node, &mut out)?;
+    }
+    Some(out)
+}
+
+fn value_contains_now(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.trim().starts_with("now"),
+        _ => false,
+    }
+}
+
+fn write_canonical_node(node: &QueryNode, out: &mut String) -> Option<()> {
+    use std::fmt::Write;
+    match node {
+        QueryNode::MatchAll { .. } => out.push_str("all"),
+        QueryNode::MatchNone => out.push_str("none"),
+        QueryNode::Term { field, value, .. } => {
+            let _ = write!(out, "term({field}={value})");
+        }
+        QueryNode::Terms { field, values, .. } => {
+            let _ = write!(out, "terms({field}=[");
+            for (i, v) in values.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{v}");
+            }
+            out.push_str("])");
+        }
+        QueryNode::Ids { values, .. } => {
+            let _ = write!(out, "ids({values:?})");
+        }
+        QueryNode::Range {
+            field,
+            gt,
+            gte,
+            lt,
+            lte,
+            ..
+        } => {
+            for bound in [gt, gte, lt, lte].into_iter().flatten() {
+                if value_contains_now(bound) {
+                    return None;
+                }
+            }
+            let _ = write!(out, "range({field}:gt={gt:?},gte={gte:?},lt={lt:?},lte={lte:?})");
+        }
+        QueryNode::Exists { field } => {
+            let _ = write!(out, "exists({field})");
+        }
+        QueryNode::Prefix { field, value, .. } => {
+            let _ = write!(out, "prefix({field}={value})");
+        }
+        QueryNode::Wildcard { field, value, .. } => {
+            let _ = write!(out, "wildcard({field}={value})");
+        }
+        QueryNode::Match {
+            field,
+            query,
+            operator,
+            ..
+        } => {
+            let _ = write!(out, "match({field}={query},{operator:?})");
+        }
+        QueryNode::MatchPhrase { field, query, .. } => {
+            let _ = write!(out, "phrase({field}={query})");
+        }
+        QueryNode::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            minimum_should_match,
+            ..
+        } => {
+            out.push_str("bool(m=[");
+            for c in must {
+                write_canonical_node(c, out)?;
+                out.push(';');
+            }
+            out.push_str("],f=[");
+            for c in filter {
+                write_canonical_node(c, out)?;
+                out.push(';');
+            }
+            out.push_str("],s=[");
+            for c in should {
+                write_canonical_node(c, out)?;
+                out.push(';');
+            }
+            out.push_str("],n=[");
+            for c in must_not {
+                write_canonical_node(c, out)?;
+                out.push(';');
+            }
+            let _ = write!(out, "],msm={minimum_should_match:?})");
+        }
+        QueryNode::Nested { query } => {
+            out.push_str("nested(");
+            write_canonical_node(query, out)?;
+            out.push(')');
+        }
+        QueryNode::MultiMatch { .. } | QueryNode::QueryString { .. } => return None,
+    }
+    Some(())
+}
+
+/// Segment-cached filter query backed by `SegmentFilterCache` (Sparse `Vec<u32>` or Dense bitset).
+struct CachedSegmentFilterQuery {
+    key: String,
+    key_hash: u64,
+    inner: Box<dyn Query>,
+    cache: std::sync::Arc<crate::engine::SegmentFilterCache>,
+}
+
+impl std::fmt::Debug for CachedSegmentFilterQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedSegmentFilterQuery")
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+impl CachedSegmentFilterQuery {
+    fn new(
+        key: String,
+        inner: Box<dyn Query>,
+        cache: std::sync::Arc<crate::engine::SegmentFilterCache>,
+    ) -> Self {
+        let key_hash = fxhash::hash64(key.as_bytes());
+        Self {
+            key,
+            key_hash,
+            inner,
+            cache,
+        }
+    }
+}
+
+impl Clone for CachedSegmentFilterQuery {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            key_hash: self.key_hash,
+            inner: self.inner.box_clone(),
+            cache: std::sync::Arc::clone(&self.cache),
+        }
+    }
+}
+
+impl Query for CachedSegmentFilterQuery {
+    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        // Filter queries never need BM25 scoring; preserve real schema for sub-weights.
+        let inner_weight = self
+            .inner
+            .weight(EnableScoring::disabled_from_schema(enable_scoring.schema()))?;
+        Ok(Box::new(CachedSegmentFilterWeight {
+            key: self.key.clone(),
+            key_hash: self.key_hash,
+            inner: inner_weight,
+            cache: std::sync::Arc::clone(&self.cache),
+        }))
+    }
+}
+
+struct CachedSegmentFilterWeight {
+    key: String,
+    key_hash: u64,
+    inner: Box<dyn Weight>,
+    cache: std::sync::Arc<crate::engine::SegmentFilterCache>,
+}
+
+impl Weight for CachedSegmentFilterWeight {
+    fn scorer(&self, reader: &SegmentReader, _boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        let seg_id = reader.segment_id();
+        if let Some(docset) = self.cache.get(seg_id, self.key_hash, &self.key) {
+            if docset.is_empty() {
+                return Ok(Box::new(tantivy::query::EmptyScorer));
+            }
+            return Ok(Box::new(crate::engine::CachedDocSetScorer::new(docset, 0.0)));
+        }
+
+        let inner_scorer = self.inner.scorer(reader, 0.0)?;
+        let docset = std::sync::Arc::new(crate::engine::CachedDocSet::from_scorer(
+            inner_scorer,
+            reader.max_doc(),
+        ));
+        self.cache.insert(
+            seg_id,
+            self.key_hash,
+            self.key.clone(),
+            std::sync::Arc::clone(&docset),
+        );
+        if docset.is_empty() {
+            return Ok(Box::new(tantivy::query::EmptyScorer));
+        }
+        Ok(Box::new(crate::engine::CachedDocSetScorer::new(docset, 0.0)))
+    }
+
+    fn explain(&self, _reader: &SegmentReader, _doc: DocId) -> tantivy::Result<Explanation> {
+        Ok(Explanation::new("CachedSegmentFilterQuery", 0.0))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FastRangeSpec {
+    F64 {
+        lower: Bound<f64>,
+        upper: Bound<f64>,
+    },
+    I64 {
+        lower: Bound<i64>,
+        upper: Bound<i64>,
+    },
+    Date {
+        lower: Bound<tantivy::DateTime>,
+        upper: Bound<tantivy::DateTime>,
+    },
+}
+
+/// Lazy columnar fast-field range query with segment min/max O(1) pruning and O(1) `seek(target)`.
+///
+/// Unlike Tantivy's default `RangeQuery::new_term_bounds` (which scans every document in the
+/// segment and allocates a BitSet eagerly), `FastRangeQuery` reports `size_hint() = max_doc` so
+/// `Intersection` places it last and only probes the columnar array for docs surviving selective
+/// inverted-index clauses.
+#[derive(Debug, Clone)]
+struct FastRangeQuery {
+    field: String,
+    spec: FastRangeSpec,
+    score: Score,
+}
+
+impl FastRangeQuery {
+    fn new(field: String, spec: FastRangeSpec, score: Score) -> Self {
+        Self { field, spec, score }
+    }
+}
+
+impl Query for FastRangeQuery {
+    fn weight(&self, _enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        Ok(Box::new(FastRangeWeight {
+            field: self.field.clone(),
+            spec: self.spec.clone(),
+            score: self.score,
+        }))
+    }
+}
+
+struct FastRangeWeight {
+    field: String,
+    spec: FastRangeSpec,
+    score: Score,
+}
+
+#[inline]
+fn val_in_bounds<T: PartialOrd>(val: T, lower: &Bound<T>, upper: &Bound<T>) -> bool {
+    let lo_ok = match lower {
+        Bound::Included(lo) => val >= *lo,
+        Bound::Excluded(lo) => val > *lo,
+        Bound::Unbounded => true,
+    };
+    if !lo_ok {
+        return false;
+    }
+    match upper {
+        Bound::Included(hi) => val <= *hi,
+        Bound::Excluded(hi) => val < *hi,
+        Bound::Unbounded => true,
+    }
+}
+
+#[inline]
+fn segment_disjoint<T: PartialOrd>(min_v: T, max_v: T, lower: &Bound<T>, upper: &Bound<T>) -> bool {
+    let below_lower = match lower {
+        Bound::Included(lo) => max_v < *lo,
+        Bound::Excluded(lo) => max_v <= *lo,
+        Bound::Unbounded => false,
+    };
+    if below_lower {
+        return true;
+    }
+    match upper {
+        Bound::Included(hi) => min_v > *hi,
+        Bound::Excluded(hi) => min_v >= *hi,
+        Bound::Unbounded => false,
+    }
+}
+
+impl Weight for FastRangeWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        let max_doc = reader.max_doc();
+        if max_doc == 0 {
+            return Ok(Box::new(tantivy::query::EmptyScorer));
+        }
+        let eff_score = self.score * boost;
+        match &self.spec {
+            FastRangeSpec::F64 { lower, upper } => {
+                let Some(col) = reader.fast_fields().f64(&self.field).ok() else {
+                    return Ok(Box::new(tantivy::query::EmptyScorer));
+                };
+                if segment_disjoint(col.min_value(), col.max_value(), lower, upper) {
+                    return Ok(Box::new(tantivy::query::EmptyScorer));
+                }
+                Ok(Box::new(FastRangeScorer::new(
+                    col, max_doc, *lower, *upper, eff_score,
+                )))
+            }
+            FastRangeSpec::I64 { lower, upper } => {
+                let Some(col) = reader.fast_fields().i64(&self.field).ok() else {
+                    return Ok(Box::new(tantivy::query::EmptyScorer));
+                };
+                if segment_disjoint(col.min_value(), col.max_value(), lower, upper) {
+                    return Ok(Box::new(tantivy::query::EmptyScorer));
+                }
+                Ok(Box::new(FastRangeScorer::new(
+                    col, max_doc, *lower, *upper, eff_score,
+                )))
+            }
+            FastRangeSpec::Date { lower, upper } => {
+                let Some(col) = reader.fast_fields().date(&self.field).ok() else {
+                    return Ok(Box::new(tantivy::query::EmptyScorer));
+                };
+                if segment_disjoint(col.min_value(), col.max_value(), lower, upper) {
+                    return Ok(Box::new(tantivy::query::EmptyScorer));
+                }
+                Ok(Box::new(FastRangeScorer::new(
+                    col, max_doc, *lower, *upper, eff_score,
+                )))
+            }
+        }
+    }
+
+    fn explain(&self, _reader: &SegmentReader, _doc: DocId) -> tantivy::Result<Explanation> {
+        Ok(Explanation::new("FastRangeQuery", self.score))
+    }
+}
+
+struct FastRangeScorer<T: tantivy::columnar::MonotonicallyMappableToU64 + PartialOrd + Copy + Send + Sync + 'static> {
+    col: tantivy::columnar::Column<T>,
+    single_valued: bool,
+    max_doc: DocId,
+    current: DocId,
+    lower: Bound<T>,
+    upper: Bound<T>,
+    score: Score,
+}
+
+impl<T: tantivy::columnar::MonotonicallyMappableToU64 + PartialOrd + Copy + Send + Sync + 'static>
+    FastRangeScorer<T>
+{
+    fn new(
+        col: tantivy::columnar::Column<T>,
+        max_doc: DocId,
+        lower: Bound<T>,
+        upper: Bound<T>,
+        score: Score,
+    ) -> Self {
+        let single_valued = matches!(
+            col.index.get_cardinality(),
+            tantivy::columnar::Cardinality::Full | tantivy::columnar::Cardinality::Optional
+        );
+        let mut s = Self {
+            col,
+            single_valued,
+            max_doc,
+            current: 0,
+            lower,
+            upper,
+            score,
+        };
+        s.find_first_from(0);
+        s
+    }
+
+    #[inline]
+    fn doc_matches(&self, doc: DocId) -> bool {
+        if self.single_valued {
+            self.col
+                .first(doc)
+                .is_some_and(|v| val_in_bounds(v, &self.lower, &self.upper))
+        } else {
+            self.col
+                .values_for_doc(doc)
+                .any(|v| val_in_bounds(v, &self.lower, &self.upper))
+        }
+    }
+
+    #[inline]
+    fn find_first_from(&mut self, start: DocId) -> DocId {
+        let mut d = start;
+        while d < self.max_doc {
+            if self.doc_matches(d) {
+                self.current = d;
+                return d;
+            }
+            d += 1;
+        }
+        self.current = TERMINATED;
+        TERMINATED
+    }
+}
+
+impl<T: tantivy::columnar::MonotonicallyMappableToU64 + PartialOrd + Copy + Send + Sync + 'static>
+    DocSet for FastRangeScorer<T>
+{
+    #[inline]
+    fn advance(&mut self) -> DocId {
+        if self.current == TERMINATED {
+            return TERMINATED;
+        }
+        self.find_first_from(self.current.saturating_add(1))
+    }
+
+    #[inline]
+    fn seek(&mut self, target: DocId) -> DocId {
+        if self.current == TERMINATED || target <= self.current {
+            return self.current;
+        }
+        if target >= self.max_doc {
+            self.current = TERMINATED;
+            return TERMINATED;
+        }
+        self.find_first_from(target)
+    }
+
+    #[inline]
+    fn doc(&self) -> DocId {
+        self.current
+    }
+
+    #[inline]
+    fn size_hint(&self) -> u32 {
+        self.max_doc
+    }
+}
+
+impl<T: tantivy::columnar::MonotonicallyMappableToU64 + PartialOrd + Copy + Send + Sync + 'static>
+    Scorer for FastRangeScorer<T>
+{
+    #[inline]
+    fn score(&mut self) -> Score {
+        self.score
     }
 }

@@ -17,6 +17,7 @@ Environment variables:
 - `SAM_BIND_ADDR` — listen address (default `127.0.0.1:9200`)
 - `SAM_WORKERS` — thread-per-core `monoio` worker count with `SO_REUSEPORT` (default: available CPU cores)
 - `SAM_REFRESH_INTERVAL_MS` — background commit/reload interval for dirty indices in milliseconds; `0` disables auto-refresh (default `1000`)
+- `SAM_SEARCHABLE_WRITE_BUFFER` — make uncommitted writes immediately visible in `_search`, `_count`, `aggs`, and filtered `knn` before `_refresh` with zero overhead on clean indices (default `true`; set to `false` or `0` for classic NRT)
 - `SAM_WRITER_HEAP_BYTES` — per-index Tantivy `IndexWriter` heap budget in bytes, minimum 15 MB (default `15000000`)
 - `SAM_QUERY_CACHE_MAX_ENTRIES` — maximum cached search responses across all shards; `0` disables the query cache (default `1024`)
 - `SAM_API_KEY` — optional comma-separated API keys (accepted via `Authorization: ApiKey <key>`, `Authorization: Bearer <key>`, or `X-API-Key: <key>`)
@@ -110,11 +111,12 @@ Kibana will be available at `http://localhost:5601`. On startup it creates `.kib
 
 ### Mapping types
 
-`text` (with `fields` multi-fields), `keyword`, `long`, `integer`, `float`, `double`, `boolean`, `date` (RFC 3339, `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, epoch millis, and basic `now-15m` date math), plus nested `properties` flattened via dotted paths (e.g. `meta.brand`) and `"_source": { "enabled": false }` for search/aggregation-only indices with minimal RAM usage.
+`text` (with `fields` multi-fields), `keyword`, `long`, `integer`, `float`, `double`, `boolean`, `date` (RFC 3339, `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, epoch millis, and basic `now-15m` date math), `dense_vector` (`dims: 1..=4096`, `similarity: cosine | dot_product | l2_norm`, optional HNSW `index_options: { m, ef_construction }`), plus nested `properties` flattened via dotted paths (e.g. `meta.brand`) and `"_source": { "enabled": false }` for search/aggregation-only indices with minimal RAM usage.
 
 ### Query DSL
 
 - Queries: `match_all`, `match_none`, `match` (`or`/`and`), `match_phrase`, `multi_match`, `term`, `terms`, `ids`, `prefix`, `wildcard`, `query_string`, `simple_query_string`, `range` (`gt`/`gte`/`lt`/`lte`), `bool` (`must`/`filter`/`should`/`must_not`/`minimum_should_match`), `exists`, `nested` (flattened evaluation)
+- Vector & Hybrid Search: top-level `knn` (single or multi-vector, SIMD HNSW + exact scan, pre-filtering via `knn.filter`, `cosine` / `dot_product` / `l2_norm`), plus hybrid BM25 + `knn` fusion (weighted sum or Reciprocal Rank Fusion via `rank.rrf`)
 - Pagination & sorting: `from`, `size`, multi-column `sort` on `_score` and any fast field (`keyword`, numeric, `boolean`, `date`)
 - Field projection: `_source` (`true`, `false`, field list, `{ includes, excludes }` with wildcards), `docvalue_fields`
 - Aggregations (`aggs` / `aggregations`): `terms` (with nested sub-aggregations), `date_histogram`, `histogram`, `avg`, `min`, `max`, `sum`, `stats`
@@ -126,7 +128,6 @@ Unsupported query types, unknown fields on user indices, or sorting/aggregating 
 - Distributed sharding / replication
 - Painless scripting (`script_fields` with scripts)
 - True Lucene block-join `nested` / `has_child` / `has_parent`
-- Vector / kNN search
 - Additional query types: `fuzzy`, `regexp`
 - Additional aggregation types beyond the list above: `cardinality`, `percentiles`, `composite`
 - `highlight`, `scroll`, `search_after`
@@ -142,7 +143,7 @@ Unsupported query types, unknown fields on user indices, or sorting/aggregating 
 
 **HTTP, compression, caching & SIMD hot paths.** Instead of a generic framework + Tower middleware stack, `sam_engine` runs a thread-per-core `monoio` worker pool (`io_uring` + `SO_REUSEPORT` on Linux; round-robin multi-core connection dispatch over `kqueue` on macOS/BSD, with `TCP_NODELAY`), reuses read/write buffers per Keep-Alive connection, parses HTTP/1.1 with SIMD-accelerated `httparse` (Keep-Alive, pipelining, `Content-Length`, `Transfer-Encoding: chunked`, `Expect: 100-continue`, `gzip`/`zstd` request decompression and response compression), dispatches synchronously through a pre-compiled `matchit` radix tree, and uses `mimalloc` as the global allocator. Single-index compact `_search` (`?pretty=false`) writes JSON directly into a byte buffer with `itoa`/`ryu` and splices stored `_source` bytes verbatim without intermediate `serde_json::Value` trees; repeated queries against unchanged index generations are served from a sharded segment-generation-aware `QueryCache`. Single-column numeric/date/boolean sorting takes Tantivy's zero-allocation `TopDocs::order_by_fast_field` path, and clean read paths skip uncommitted/version `RwLock` checks. Bulk ingest uses `simd_json::BorrowedValue` directly over raw NDJSON slices, parallelizes `TantivyDocument` building across cores, tracks document versions in a packed `FxHashMap<u64, u64>` (skipping `delete_term` for new IDs), and compresses `_source` blocks with Zstd level 1 (or skips storing `_source` completely when `_source.enabled` is `false`). `src/simd.rs` provides explicit AArch64 NEON / x86_64 SSE2 routines for ASCII whitespace scanning, index-name validation, ASCII lowercasing, and score/metric reductions.
 
-**Concurrency & commits.** The index registry is behind `Arc<RwLock<HashMap<...>>>`. Search and `GET _doc` paths never acquire the `IndexWriter` mutex: `IndexReader` runs with `ReloadPolicy::Manual` for lock-free MVCC reads, while a small per-index uncommitted map gives `GET _doc/{id}` immediate read-your-writes consistency without committing on every write. `_bulk` acquires the writer once and commits once at the end of the batch; single writes become searchable on `_refresh`, `?refresh=true`, or the background `monoio` timer tick.
+**Concurrency, commits & searchable write buffer.** The index registry is behind `Arc<RwLock<HashMap<...>>>`. Search and `GET _doc` paths never acquire the `IndexWriter` mutex: `IndexReader` runs with `ReloadPolicy::Manual` for lock-free MVCC reads. Uncommitted single-document writes (`PUT/POST _doc`, `_create`, `_update`, `DELETE _doc`) and moderate `_bulk?refresh=false` batches are staged in a per-index in-memory write buffer that makes them immediately visible to `GET _doc`, `_search`, `_count`, `aggs`, and filtered `knn` (0 ms visibility latency) without forcing Tantivy commits. Committed segments exclude shadowed/deleted `_id`s via `MustNot(TermSetQuery)` while matching uncommitted documents are evaluated directly in RAM and merged in exact sort/score order. When an index is clean (`dirty == false`), the write-buffer overlay is skipped via a single atomic load (0 ns overhead). Streaming bulk loads above the buffer threshold stay flat in RAM and become searchable on `_refresh` or the background `monoio` timer tick. Set `SAM_SEARCHABLE_WRITE_BUFFER=false` to disable real-time search overlay.
 
 ## Layout
 
@@ -150,17 +151,20 @@ Unsupported query types, unknown fields on user indices, or sorting/aggregating 
 src/
 ├── main.rs            # mimalloc allocator, env config, multi-core monoio launcher
 ├── lib.rs
-├── simd.rs            # AArch64 NEON / x86_64 SSE2 + simd-json + memchr utilities
+├── simd.rs            # AArch64 NEON / x86_64 SSE2 (dot/L2/string/stats) + simd-json + memchr
+├── vector/mod.rs      # contiguous SIMD HNSW + exact-scan dense_vector index
 ├── error.rs           # ES-formatted HTTP error mapping
 ├── models/mod.rs      # request/response DTOs
 ├── mapping/mod.rs     # ES mapping -> Tantivy schema & JSON conversion
 ├── engine/
-│   ├── cache.rs       # sharded segment-generation-aware query/filter cache
-│   ├── storage.rs     # IndexStorage trait + RamStorage
+│   ├── cache.rs        # sharded segment-generation-aware query response cache
+│   ├── filter_cache.rs # sharded per-segment Sparse/Dense filter bitset cache
+│   ├── storage.rs      # IndexStorage trait + RamStorage
 │   ├── index.rs       # IndexRuntime, ManagedIndex, reader/writer coordination, _forcemerge
 │   └── manager.rs     # index/alias/template registry & background refresh
 ├── dsl/
 │   ├── mod.rs         # search execution, zero-Value JSON writer, multi-index merge, _source filtering
+│   ├── buffer.rs      # real-time searchable write-buffer query evaluator, sorter & agg merger
 │   ├── query.rs       # AST parser, validator, Tantivy query builder
 │   ├── sort.rs        # MultiSortCollector (fast-field + _score top-k)
 │   └── aggs.rs        # aggregation validation & Tantivy collector bridge

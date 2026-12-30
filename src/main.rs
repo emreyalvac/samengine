@@ -45,6 +45,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(1024);
 
+    let searchable_write_buffer = env::var("SAM_SEARCHABLE_WRITE_BUFFER")
+        .ok()
+        .map(|v| !(v.eq_ignore_ascii_case("false") || v == "0"))
+        .unwrap_or(true);
+
     let workers = env::var("SAM_WORKERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -60,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         writer_memory_bytes,
         auto_refresh_interval: refresh_interval,
         query_cache_max_entries,
+        searchable_write_buffer,
     };
 
     let auth = AuthConfig::from_env();

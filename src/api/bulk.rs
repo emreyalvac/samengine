@@ -42,8 +42,8 @@ struct BulkOperation<'a> {
 }
 
 enum PreparedOp<'a> {
-    Index(EngineResult<TantivyDocument>, &'a [u8]),
-    Create(EngineResult<TantivyDocument>, &'a [u8]),
+    Index(EngineResult<(TantivyDocument, Vec<(String, Vec<f32>)>)>, &'a [u8]),
+    Create(EngineResult<(TantivyDocument, Vec<(String, Vec<f32>)>)>, &'a [u8]),
     Update { doc: &'a Value, doc_as_upsert: bool },
     Delete,
 }
@@ -184,8 +184,13 @@ pub fn execute_bulk(
                 .collect()
         };
 
-        // Never stage massive streaming bulk batches in `uncommitted_docs` to keep RAM flat.
-        let stage_raw_on_uncommitted = false;
+        // Stage uncommitted bulk batches into the searchable write buffer for normal batches
+        // (`<= 10,000` ops, bounded at 50k total buffered docs), while keeping massive streaming
+        // bulk loads (e.g. 10M docs in 25k chunks) flat in RAM.
+        let stage_raw_on_uncommitted = !commit_at_end
+            && runtime.searchable_write_buffer
+            && indexed_ops.len() <= 10_000
+            && runtime.uncommitted_len() + indexed_ops.len() <= 50_000;
         let batch_outcomes = runtime.execute_bulk_batch_with_commit(commit_at_end, |ctx| {
             ctx.reserve_capacity(indexed_ops.len());
             let mut outcomes = Vec::with_capacity(indexed_ops.len());
@@ -193,13 +198,13 @@ pub fn execute_bulk(
             for ((pos, op), prep) in indexed_ops.into_iter().zip(prepared.into_iter()) {
                 let (item, failed) = match prep {
                     PreparedOp::Index(doc_res, raw_line) => match doc_res {
-                        Ok(doc) => {
+                        Ok((doc, vectors)) => {
                             let stage = if stage_raw_on_uncommitted {
                                 std::str::from_utf8(raw_line).ok()
                             } else {
                                 None
                             };
-                            match ctx.upsert_prebuilt(&op.id, doc, stage) {
+                            match ctx.upsert_prebuilt(&op.id, doc, &vectors, stage) {
                                 Ok((existed, meta)) => (
                                     BulkItemResult {
                                         _index: concrete_name.clone(),
@@ -222,13 +227,13 @@ pub fn execute_bulk(
                         Err(e) => error_item(&concrete_name, &op.id, e),
                     },
                     PreparedOp::Create(doc_res, raw_line) => match doc_res {
-                        Ok(doc) => {
+                        Ok((doc, vectors)) => {
                             let stage = if stage_raw_on_uncommitted {
                                 std::str::from_utf8(raw_line).ok()
                             } else {
                                 None
                             };
-                            match ctx.create_prebuilt(&op.id, doc, stage) {
+                            match ctx.create_prebuilt(&op.id, doc, &vectors, stage) {
                                 Ok(meta) => (
                                     BulkItemResult {
                                         _index: concrete_name.clone(),

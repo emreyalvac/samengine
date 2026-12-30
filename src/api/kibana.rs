@@ -2,10 +2,8 @@ use std::time::Instant;
 
 use http::StatusCode;
 use serde_json::{json, Map, Value};
-use tantivy::collector::Count;
 
 use crate::api::http::{ApiRequest, ApiResponse};
-use crate::dsl::query::build_tantivy_query;
 use crate::dsl::{empty_search_response, execute_multi_search, parse_search_request};
 use crate::engine::{Engine, ManagedIndex};
 use crate::error::{EngineError, EngineResult};
@@ -792,8 +790,7 @@ pub fn count_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let mut shards: u32 = 0;
     for idx in matched {
         if let Some(rt) = idx.runtime_if_ready()? {
-            let q = build_tantivy_query(&parsed.query, &rt)?;
-            let count = rt.searcher().search(&q, &Count)?;
+            let count = crate::dsl::count_with_write_buffer(&rt, &parsed.query)?;
             total += count;
             shards += 1;
         }

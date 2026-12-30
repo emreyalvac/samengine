@@ -150,12 +150,14 @@ fn test_single_doc_crud_upsert_and_refresh_consistency() {
     assert_eq!(doc["found"], true);
     assert_eq!(doc["_source"]["views"], 10);
 
-    // Search before refresh does NOT see uncommitted doc yet
+    // Searchable write buffer (enabled by default) sees uncommitted doc immediately
     let (s, sr) = send_json(&app, Method::POST, "/articles/_search", Some(json!({})));
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(sr["hits"]["total"]["value"], 0);
+    assert_eq!(sr["hits"]["total"]["value"], 1);
+    assert_eq!(sr["hits"]["hits"][0]["_id"], "1");
+    assert_eq!(sr["hits"]["hits"][0]["_source"]["views"], 10);
 
-    // Explicit refresh makes it visible
+    // Explicit refresh commits it cleanly with zero duplicates
     let (s, _) = send_json(&app, Method::POST, "/articles/_refresh", None);
     assert_eq!(s, StatusCode::OK);
 
@@ -1314,4 +1316,537 @@ fn test_prometheus_metrics_endpoint() {
     assert!(text.contains("sam_indices_total 1"));
     assert!(text.contains("sam_index_docs_total{index=\"products\"} 5"));
     assert!(text.contains("sam_index_segments_total{index=\"products\"} "));
+}
+
+#[test]
+fn test_dense_vector_knn_filtered_and_hybrid_rrf() {
+    let app = test_app();
+
+    // Create index with dense_vector (cosine) + l2 vector + lexical/filter fields
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "title": { "type": "text" },
+                "category": { "type": "keyword" },
+                "price": { "type": "double" },
+                "embedding": {
+                    "type": "dense_vector",
+                    "dims": 4,
+                    "similarity": "cosine",
+                    "index_options": { "m": 16, "ef_construction": 64 }
+                },
+                "coords": {
+                    "type": "dense_vector",
+                    "dims": 2,
+                    "similarity": "l2_norm"
+                }
+            }
+        }
+    });
+    let (s, _) = send_json(&app, Method::PUT, "/vec_items", Some(mapping));
+    assert_eq!(s, StatusCode::OK);
+
+    // Mapping reflection includes dense_vector metadata
+    let (s, m) = send_json(&app, Method::GET, "/vec_items/_mapping", None);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m["vec_items"]["mappings"]["properties"]["embedding"]["type"], "dense_vector");
+    assert_eq!(m["vec_items"]["mappings"]["properties"]["embedding"]["dims"], 4);
+    assert_eq!(m["vec_items"]["mappings"]["properties"]["embedding"]["similarity"], "cosine");
+
+    // Dimension mismatch returns explicit 400 mapper_parsing_exception
+    let (s, err) = send_json(
+        &app,
+        Method::PUT,
+        "/vec_items/_doc/bad1",
+        Some(json!({ "title": "Bad dim", "embedding": [1.0, 2.0] })),
+    );
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["type"], "mapper_parsing_exception");
+
+    // Bulk load docs with embeddings
+    let ndjson = concat!(
+        r#"{"index":{"_id":"1"}}"#, "\n",
+        r#"{"title":"Rust Search Engine","category":"books","price":45.0,"embedding":[1.0,0.0,0.0,0.0],"coords":[0.0,0.0]}"#, "\n",
+        r#"{"index":{"_id":"2"}}"#, "\n",
+        r#"{"title":"Vector Database Guide","category":"books","price":60.0,"embedding":[0.9,0.4,0.0,0.0],"coords":[1.0,0.0]}"#, "\n",
+        r#"{"index":{"_id":"3"}}"#, "\n",
+        r#"{"title":"Wireless Noise Cancelling Headphones","category":"audio","price":250.0,"embedding":[0.0,1.0,0.0,0.0],"coords":[10.0,10.0]}"#, "\n",
+        r#"{"index":{"_id":"4"}}"#, "\n",
+        r#"{"title":"Rust Async Audio DSP","category":"audio","price":120.0,"embedding":[0.85,0.5,0.0,0.0],"coords":[2.0,1.0]}"#, "\n"
+    );
+    let (s, bulk_res) = send_ndjson(&app, "/vec_items/_bulk", ndjson);
+    assert_eq!(s, StatusCode::OK, "bulk failed: {bulk_res}");
+    assert_eq!(bulk_res["errors"], false);
+
+    // 1. Standalone kNN cosine search (both pretty and compact)
+    for uri in ["/vec_items/_search", "/vec_items/_search?pretty=false"] {
+        let (s, res) = send_json(
+            &app,
+            Method::POST,
+            uri,
+            Some(json!({
+                "size": 3,
+                "knn": {
+                    "field": "embedding",
+                    "query_vector": [1.0, 0.0, 0.0, 0.0],
+                    "k": 3,
+                    "num_candidates": 10
+                }
+            })),
+        );
+        assert_eq!(s, StatusCode::OK, "knn failed: {res}");
+        let hits = res["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0]["_id"], "1");
+        assert!((hits[0]["_score"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        assert_eq!(hits[1]["_id"], "2");
+        assert_eq!(hits[2]["_id"], "4");
+    }
+
+    // 2. Pre-filtered kNN (`category: "audio"`) + aggregation over kNN hits
+    let (s, filtered) = send_json(
+        &app,
+        Method::POST,
+        "/vec_items/_search",
+        Some(json!({
+            "size": 5,
+            "knn": {
+                "field": "embedding",
+                "query_vector": [1.0, 0.0, 0.0, 0.0],
+                "k": 5,
+                "num_candidates": 10,
+                "filter": { "term": { "category": "audio" } }
+            },
+            "aggs": {
+                "avg_price": { "avg": { "field": "price" } }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    let fhits = filtered["hits"]["hits"].as_array().unwrap();
+    assert_eq!(fhits.len(), 2);
+    assert_eq!(fhits[0]["_id"], "4");
+    assert_eq!(fhits[1]["_id"], "3");
+    assert_eq!(filtered["aggregations"]["avg_price"]["value"], 185.0);
+
+    // 3. L2 norm kNN search
+    let (s, l2_res) = send_json(
+        &app,
+        Method::POST,
+        "/vec_items/_search",
+        Some(json!({
+            "size": 2,
+            "knn": {
+                "field": "coords",
+                "query_vector": [1.1, 0.1],
+                "k": 2
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(l2_res["hits"]["hits"][0]["_id"], "2");
+    assert_eq!(l2_res["hits"]["hits"][1]["_id"], "1");
+
+    // 4. Hybrid Search (BM25 + kNN) with Reciprocal Rank Fusion (RRF)
+    let (s, rrf_res) = send_json(
+        &app,
+        Method::POST,
+        "/vec_items/_search",
+        Some(json!({
+            "size": 4,
+            "query": { "match": { "title": "rust" } },
+            "knn": {
+                "field": "embedding",
+                "query_vector": [0.85, 0.5, 0.0, 0.0],
+                "k": 4,
+                "num_candidates": 10
+            },
+            "rank": {
+                "rrf": { "window_size": 10, "rank_constant": 60 }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK, "rrf failed: {rrf_res}");
+    let rhits = rrf_res["hits"]["hits"].as_array().unwrap();
+    assert_eq!(rhits.len(), 4);
+    // Doc 4 matches BOTH "rust" in BM25 AND is rank #1 in kNN -> must be top RRF hit!
+    assert_eq!(rhits[0]["_id"], "4");
+
+    // 5. Upsert & Delete keep vector index consistent
+    let (s, _) = send_json(
+        &app,
+        Method::DELETE,
+        "/vec_items/_doc/1?refresh=true",
+        None,
+    );
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, after_del) = send_json(
+        &app,
+        Method::POST,
+        "/vec_items/_search",
+        Some(json!({
+            "size": 2,
+            "knn": {
+                "field": "embedding",
+                "query_vector": [1.0, 0.0, 0.0, 0.0],
+                "k": 2
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(after_del["hits"]["hits"][0]["_id"], "2");
+
+    // 6. Querying non-vector field with knn returns 400
+    let (s, err) = send_json(
+        &app,
+        Method::POST,
+        "/vec_items/_search",
+        Some(json!({
+            "knn": {
+                "field": "title",
+                "query_vector": [1.0, 0.0, 0.0, 0.0],
+                "k": 2
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["type"], "illegal_argument_exception");
+}
+
+#[test]
+fn test_segment_filter_cache_reuse_and_delete_safety() {
+    let engine = Engine::new_in_memory(EngineConfig {
+        auto_refresh_interval: None,
+        query_cache_max_entries: 0, // disable top-level response cache to exercise segment filter cache
+        ..EngineConfig::default()
+    });
+    let app = ApiRouter::new(engine);
+    setup_products_index(&app);
+
+    // First query populates segment filter cache for `category=books AND price>=30`
+    let (s, r1) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(json!({
+            "query": {
+                "bool": {
+                    "must": [{ "match": { "title": "rust" } }],
+                    "filter": [
+                        { "term": { "category": "books" } },
+                        { "range": { "price": { "gte": 30.0 } } }
+                    ]
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r1["hits"]["total"]["value"], 2);
+
+    let rt = app
+        .engine()
+        .get_index("products")
+        .unwrap()
+        .runtime_if_ready()
+        .unwrap()
+        .unwrap();
+    assert!(rt.filter_cache.misses() >= 1);
+    let hits_before = rt.filter_cache.hits();
+
+    // Second query has a DIFFERENT `must` clause ("algorithms") but the SAME `filter` -> MUST hit segment filter cache!
+    let (s, r2) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(json!({
+            "query": {
+                "bool": {
+                    "must": [{ "match": { "title": "algorithms" } }],
+                    "filter": [
+                        { "term": { "category": "books" } },
+                        { "range": { "price": { "gte": 30.0 } } }
+                    ]
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r2["hits"]["total"]["value"], 1);
+    assert_eq!(r2["hits"]["hits"][0]["_id"], "4");
+    assert!(rt.filter_cache.hits() > hits_before);
+
+    // Delete doc 4 + refresh -> alive_bitset excludes deleted doc even when segment filter bitset is cached!
+    let (s, _) = send_json(&app, Method::DELETE, "/products/_doc/4?refresh=true", None);
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, r3) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(json!({
+            "query": {
+                "bool": {
+                    "must": [{ "match": { "title": "algorithms" } }],
+                    "filter": [
+                        { "term": { "category": "books" } },
+                        { "range": { "price": { "gte": 30.0 } } }
+                    ]
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r3["hits"]["total"]["value"], 0);
+}
+
+#[test]
+fn test_searchable_write_buffer_realtime_consistency() {
+    let app = test_app();
+    setup_products_index(&app); // 5 committed docs (ids 1..=5)
+
+    // 1. Uncommitted insert (NO refresh) -> immediately visible in _search, _count, sort, aggs
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/products/_doc/6",
+        Some(json!({
+            "title": "Realtime Rust Buffer",
+            "category": "books",
+            "price": 150.0,
+            "stock": 5,
+            "in_stock": true,
+            "created_at": "2025-06-01T00:00:00Z"
+        })),
+    );
+    assert_eq!(s, StatusCode::CREATED);
+
+    // Compact JSON path (?pretty=false) also sees the write buffer immediately
+    let (s, sr) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search?pretty=false",
+        Some(json!({
+            "query": {
+                "bool": {
+                    "must": [{ "match": { "title": "realtime buffer" } }],
+                    "filter": [
+                        { "term": { "category": "books" } },
+                        { "range": { "price": { "gte": 100.0 } } }
+                    ]
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(sr["hits"]["total"]["value"], 1);
+    assert_eq!(sr["hits"]["hits"][0]["_id"], "6");
+    assert_eq!(sr["hits"]["hits"][0]["_source"]["price"], 150.0);
+
+    // _count includes uncommitted insert
+    let (s, cnt) = send_json(
+        &app,
+        Method::POST,
+        "/products/_count",
+        Some(json!({ "query": { "term": { "category": "books" } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(cnt["count"], 4); // 3 committed books + doc 6
+
+    // Sort desc by price puts uncommitted doc 6 (150.0) at rank 0 ahead of committed docs
+    let (s, sorted) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search",
+        Some(json!({
+            "size": 3,
+            "sort": [{ "price": "desc" }]
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(sorted["hits"]["total"]["value"], 6);
+    assert_eq!(sorted["hits"]["hits"][0]["_id"], "6");
+    assert_eq!(sorted["hits"]["hits"][0]["sort"][0], 150.0);
+
+    // Aggregations merge committed + uncommitted (min, max, sum, exact weighted avg, terms)
+    let (s, agg_res) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search",
+        Some(json!({
+            "size": 0,
+            "query": { "term": { "category": "books" } },
+            "aggs": {
+                "max_price": { "max": { "field": "price" } },
+                "sum_price": { "sum": { "field": "price" } },
+                "avg_price": { "avg": { "field": "price" } },
+                "by_cat": {
+                    "terms": { "field": "category" },
+                    "aggs": { "avg_p": { "avg": { "field": "price" } } }
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(agg_res["hits"]["total"]["value"], 4);
+    assert_eq!(agg_res["aggregations"]["max_price"]["value"], 150.0);
+    // Committed books prices: 49.5 + 59.0 + 39.0 = 147.5; + 150.0 = 297.5; avg = 74.375
+    let sum_val = agg_res["aggregations"]["sum_price"]["value"].as_f64().unwrap();
+    let avg_val = agg_res["aggregations"]["avg_price"]["value"].as_f64().unwrap();
+    assert!((sum_val - 297.5).abs() < 1e-6);
+    assert!((avg_val - 74.375).abs() < 1e-6);
+    let bucket = &agg_res["aggregations"]["by_cat"]["buckets"][0];
+    assert_eq!(bucket["key"], "books");
+    assert_eq!(bucket["doc_count"], 4);
+    assert!((bucket["avg_p"]["value"].as_f64().unwrap() - 74.375).abs() < 1e-6);
+
+    // 2. Uncommitted upsert shadowing a committed doc (doc 1): zero duplicates, sees new price!
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/products/_doc/1",
+        Some(json!({
+            "title": "Rust Search Engine Rewritten",
+            "category": "books",
+            "price": 500.0,
+            "stock": 1,
+            "in_stock": true,
+            "created_at": "2025-01-10T10:00:00Z"
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, sr) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search",
+        Some(json!({
+            "query": { "match": { "title": "rewritten" } }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(sr["hits"]["total"]["value"], 1);
+    assert_eq!(sr["hits"]["hits"][0]["_id"], "1");
+    assert_eq!(sr["hits"]["hits"][0]["_source"]["price"], 500.0);
+
+    // Total docs still 6 (doc 1 was shadowed, not duplicated)
+    let (s, cnt) = send_json(&app, Method::POST, "/products/_count", Some(json!({})));
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(cnt["count"], 6);
+
+    // 3. Uncommitted DELETE hides a committed doc (doc 2) immediately before _refresh
+    let (s, _) = send_json(&app, Method::DELETE, "/products/_doc/2", None);
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, cnt) = send_json(&app, Method::POST, "/products/_count", Some(json!({})));
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(cnt["count"], 5);
+
+    let (s, sr) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search",
+        Some(json!({ "query": { "ids": { "values": ["2"] } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(sr["hits"]["total"]["value"], 0);
+
+    // 4. Uncommitted _bulk?refresh=false batch is immediately searchable
+    let ndjson = concat!(
+        "{\"index\":{\"_id\":\"7\"}}\n",
+        "{\"title\":\"Bulk Buffered Item\",\"category\":\"gadgets\",\"price\":25.0,\"stock\":3,\"in_stock\":true,\"created_at\":\"2025-07-01\"}\n"
+    );
+    let r = app.dispatch(Method::POST, "/products/_bulk?refresh=false", ndjson.as_bytes());
+    assert_eq!(r.status, StatusCode::OK);
+
+    let (s, sr) = send_json(
+        &app,
+        Method::POST,
+        "/products/_search",
+        Some(json!({ "query": { "term": { "category": "gadgets" } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(sr["hits"]["total"]["value"], 1);
+    assert_eq!(sr["hits"]["hits"][0]["_id"], "7");
+
+    // 5. After _refresh, counts and results match identically (dirty resets to false)
+    let (s, _) = send_json(&app, Method::POST, "/products/_refresh", None);
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, cnt) = send_json(&app, Method::POST, "/products/_count", Some(json!({})));
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(cnt["count"], 6); // 5 original + 6 + 7 - deleted 2
+
+    // 6. Uncommitted dense_vector doc is immediately searchable in filtered kNN + hybrid RRF
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/rt_vec",
+        Some(json!({
+            "mappings": {
+                "properties": {
+                    "title": { "type": "text" },
+                    "tag": { "type": "keyword" },
+                    "vec": { "type": "dense_vector", "dims": 3, "similarity": "cosine" }
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+
+    // Insert uncommitted vector doc (no refresh)
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/rt_vec/_doc/v1",
+        Some(json!({
+            "title": "live vector doc",
+            "tag": "fresh",
+            "vec": [1.0, 0.0, 0.0]
+        })),
+    );
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (s, knn_res) = send_json(
+        &app,
+        Method::POST,
+        "/rt_vec/_search",
+        Some(json!({
+            "knn": {
+                "field": "vec",
+                "query_vector": [1.0, 0.0, 0.0],
+                "k": 5,
+                "num_candidates": 10,
+                "filter": { "term": { "tag": "fresh" } }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(knn_res["hits"]["total"]["value"], 1);
+    assert_eq!(knn_res["hits"]["hits"][0]["_id"], "v1");
+
+    // 7. Disabling searchable_write_buffer restores classic NRT behavior (0 hits before refresh)
+    let classic_engine = Engine::new_in_memory(EngineConfig {
+        auto_refresh_interval: None,
+        searchable_write_buffer: false,
+        ..EngineConfig::default()
+    });
+    let classic_app = ApiRouter::new(classic_engine);
+    let (s, _) = send_json(
+        &classic_app,
+        Method::PUT,
+        "/classic",
+        Some(json!({ "mappings": { "properties": { "title": { "type": "text" } } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = send_json(
+        &classic_app,
+        Method::PUT,
+        "/classic/_doc/1",
+        Some(json!({ "title": "pending" })),
+    );
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, sr) = send_json(&classic_app, Method::POST, "/classic/_search", Some(json!({})));
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(sr["hits"]["total"]["value"], 0);
 }

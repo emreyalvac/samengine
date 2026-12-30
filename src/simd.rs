@@ -500,6 +500,216 @@ unsafe fn sum_min_max_f64_sse2(values: &[f64]) -> (f64, f64, f64) {
     (sum, min, max)
 }
 
+/// Hardware-accelerated 4×-unrolled SIMD dot product over `f32` slices (16 floats/iter on NEON & SSE2).
+#[inline]
+pub fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len().min(b.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on AArch64 and `len <= a.len().min(b.len())`.
+        unsafe { dot_product_f32_neon(a.as_ptr(), b.as_ptr(), len) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64 and `len <= a.len().min(b.len())`.
+        unsafe { dot_product_f32_sse2(a.as_ptr(), b.as_ptr(), len) }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        a[..len].iter().zip(&b[..len]).map(|(x, y)| x * y).sum()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn dot_product_f32_neon(a: *const f32, b: *const f32, len: usize) -> f32 {
+    use std::arch::aarch64::*;
+
+    let mut i = 0usize;
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+
+    while i + 16 <= len {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a.add(i + 4)), vld1q_f32(b.add(i + 4)));
+        acc2 = vfmaq_f32(acc2, vld1q_f32(a.add(i + 8)), vld1q_f32(b.add(i + 8)));
+        acc3 = vfmaq_f32(acc3, vld1q_f32(a.add(i + 12)), vld1q_f32(b.add(i + 12)));
+        i += 16;
+    }
+    acc0 = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+    while i + 4 <= len {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+        i += 4;
+    }
+    let mut sum = vaddvq_f32(acc0);
+    while i < len {
+        sum += *a.add(i) * *b.add(i);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot_product_f32_sse2(a: *const f32, b: *const f32, len: usize) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mut i = 0usize;
+    let mut acc0 = _mm_setzero_ps();
+    let mut acc1 = _mm_setzero_ps();
+    let mut acc2 = _mm_setzero_ps();
+    let mut acc3 = _mm_setzero_ps();
+
+    while i + 16 <= len {
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(a.add(i)), _mm_loadu_ps(b.add(i))));
+        acc1 = _mm_add_ps(
+            acc1,
+            _mm_mul_ps(_mm_loadu_ps(a.add(i + 4)), _mm_loadu_ps(b.add(i + 4))),
+        );
+        acc2 = _mm_add_ps(
+            acc2,
+            _mm_mul_ps(_mm_loadu_ps(a.add(i + 8)), _mm_loadu_ps(b.add(i + 8))),
+        );
+        acc3 = _mm_add_ps(
+            acc3,
+            _mm_mul_ps(_mm_loadu_ps(a.add(i + 12)), _mm_loadu_ps(b.add(i + 12))),
+        );
+        i += 16;
+    }
+    acc0 = _mm_add_ps(_mm_add_ps(acc0, acc1), _mm_add_ps(acc2, acc3));
+    while i + 4 <= len {
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(a.add(i)), _mm_loadu_ps(b.add(i))));
+        i += 4;
+    }
+    let mut tmp = [0.0f32; 4];
+    _mm_storeu_ps(tmp.as_mut_ptr(), acc0);
+    let mut sum = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    while i < len {
+        sum += *a.add(i) * *b.add(i);
+        i += 1;
+    }
+    sum
+}
+
+/// Hardware-accelerated 4×-unrolled SIMD squared L2 (Euclidean) distance over `f32` slices.
+#[inline]
+pub fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len().min(b.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { l2_squared_f32_neon(a.as_ptr(), b.as_ptr(), len) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { l2_squared_f32_sse2(a.as_ptr(), b.as_ptr(), len) }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        a[..len]
+            .iter()
+            .zip(&b[..len])
+            .map(|(x, y)| {
+                let d = x - y;
+                d * d
+            })
+            .sum()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn l2_squared_f32_neon(a: *const f32, b: *const f32, len: usize) -> f32 {
+    use std::arch::aarch64::*;
+
+    let mut i = 0usize;
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+
+    while i + 16 <= len {
+        let d0 = vsubq_f32(vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+        let d1 = vsubq_f32(vld1q_f32(a.add(i + 4)), vld1q_f32(b.add(i + 4)));
+        let d2 = vsubq_f32(vld1q_f32(a.add(i + 8)), vld1q_f32(b.add(i + 8)));
+        let d3 = vsubq_f32(vld1q_f32(a.add(i + 12)), vld1q_f32(b.add(i + 12)));
+        acc0 = vfmaq_f32(acc0, d0, d0);
+        acc1 = vfmaq_f32(acc1, d1, d1);
+        acc2 = vfmaq_f32(acc2, d2, d2);
+        acc3 = vfmaq_f32(acc3, d3, d3);
+        i += 16;
+    }
+    acc0 = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+    while i + 4 <= len {
+        let d = vsubq_f32(vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+        acc0 = vfmaq_f32(acc0, d, d);
+        i += 4;
+    }
+    let mut sum = vaddvq_f32(acc0);
+    while i < len {
+        let d = *a.add(i) - *b.add(i);
+        sum += d * d;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn l2_squared_f32_sse2(a: *const f32, b: *const f32, len: usize) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mut i = 0usize;
+    let mut acc0 = _mm_setzero_ps();
+    let mut acc1 = _mm_setzero_ps();
+    let mut acc2 = _mm_setzero_ps();
+    let mut acc3 = _mm_setzero_ps();
+
+    while i + 16 <= len {
+        let d0 = _mm_sub_ps(_mm_loadu_ps(a.add(i)), _mm_loadu_ps(b.add(i)));
+        let d1 = _mm_sub_ps(_mm_loadu_ps(a.add(i + 4)), _mm_loadu_ps(b.add(i + 4)));
+        let d2 = _mm_sub_ps(_mm_loadu_ps(a.add(i + 8)), _mm_loadu_ps(b.add(i + 8)));
+        let d3 = _mm_sub_ps(_mm_loadu_ps(a.add(i + 12)), _mm_loadu_ps(b.add(i + 12)));
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(d0, d0));
+        acc1 = _mm_add_ps(acc1, _mm_mul_ps(d1, d1));
+        acc2 = _mm_add_ps(acc2, _mm_mul_ps(d2, d2));
+        acc3 = _mm_add_ps(acc3, _mm_mul_ps(d3, d3));
+        i += 16;
+    }
+    acc0 = _mm_add_ps(_mm_add_ps(acc0, acc1), _mm_add_ps(acc2, acc3));
+    while i + 4 <= len {
+        let d = _mm_sub_ps(_mm_loadu_ps(a.add(i)), _mm_loadu_ps(b.add(i)));
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(d, d));
+        i += 4;
+    }
+    let mut tmp = [0.0f32; 4];
+    _mm_storeu_ps(tmp.as_mut_ptr(), acc0);
+    let mut sum = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    while i < len {
+        let d = *a.add(i) - *b.add(i);
+        sum += d * d;
+        i += 1;
+    }
+    sum
+}
+
+/// Normalizes an `f32` vector in place to unit L2 length and returns its original L2 norm.
+#[inline]
+pub fn normalize_in_place_f32(v: &mut [f32]) -> f32 {
+    let norm_sq = dot_product_f32(v, v);
+    let norm = norm_sq.sqrt();
+    if norm > 0.0 && norm.is_finite() {
+        let inv = 1.0 / norm;
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+    norm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,5 +759,29 @@ mod tests {
         assert_eq!(lines[0], br#"{"a":1}"#);
         assert_eq!(lines[1], br#"{"b":2}"#);
         assert_eq!(lines[2], br#"{"c":3}"#);
+    }
+
+    #[test]
+    fn test_simd_vector_distances_and_normalize() {
+        for dim in [3usize, 17, 128, 385] {
+            let a: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let b: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.29).cos()).collect();
+
+            let expected_dot: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let expected_l2: f32 = a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum();
+
+            assert!(
+                (dot_product_f32(&a, &b) - expected_dot).abs()
+                    <= 1e-5 * expected_dot.abs().max(1.0)
+            );
+            assert!(
+                (l2_squared_f32(&a, &b) - expected_l2).abs() <= 1e-5 * expected_l2.abs().max(1.0)
+            );
+
+            let mut norm_v = a.clone();
+            let norm = normalize_in_place_f32(&mut norm_v);
+            assert!(norm > 0.0);
+            assert!((dot_product_f32(&norm_v, &norm_v) - 1.0).abs() < 1e-4);
+        }
     }
 }

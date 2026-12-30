@@ -12,8 +12,10 @@ use tantivy::{DateTime as TantivyDateTime, TantivyDocument};
 
 use crate::error::{EngineError, EngineResult};
 use crate::models::MappingsSpec;
+use crate::vector::{VectorFieldSpec, VectorSimilarity};
 
 pub const INTERNAL_ID_FIELD: &str = "_id";
+pub const INTERNAL_ID_HASH_FIELD: &str = "_id_hash";
 pub const INTERNAL_SOURCE_FIELD: &str = "_source";
 pub const INTERNAL_FIELD_NAMES: &str = "_field_names";
 
@@ -132,6 +134,8 @@ pub struct IndexMapping {
     pub fields: BTreeMap<String, FieldType>,
     /// Primary fields and their attached multi-fields for document ingestion.
     pub primary_fields: BTreeMap<String, FieldMapping>,
+    /// Dense vector fields (`type: "dense_vector"`) backed by the SIMD HNSW `VectorStore`.
+    pub vector_fields: BTreeMap<String, VectorFieldSpec>,
     /// Object subtrees explicitly configured with `"dynamic": true`, `"enabled": false`,
     /// `"type": "object"`, or `"type": "flattened"` where arbitrary child fields are stored
     /// in `_source` even if the top-level mapping is `"strict"`.
@@ -156,14 +160,23 @@ impl IndexMapping {
 
         let mut fields = BTreeMap::new();
         let mut primary_fields = BTreeMap::new();
+        let mut vector_fields = BTreeMap::new();
         let mut flexible_prefixes = Vec::new();
-        parse_properties("", props, &mut fields, &mut primary_fields, &mut flexible_prefixes)?;
+        parse_properties(
+            "",
+            props,
+            &mut fields,
+            &mut primary_fields,
+            &mut vector_fields,
+            &mut flexible_prefixes,
+        )?;
 
         Ok(Some(Self {
             dynamic,
             source_enabled,
             fields,
             primary_fields,
+            vector_fields,
             flexible_prefixes,
             meta: spec._meta.clone(),
         }))
@@ -199,6 +212,7 @@ impl IndexMapping {
             source_enabled,
             fields,
             primary_fields,
+            vector_fields: BTreeMap::new(),
             flexible_prefixes: Vec::new(),
             meta: None,
         })
@@ -215,6 +229,11 @@ impl IndexMapping {
     pub fn build_tantivy_schema(&self) -> (Schema, SchemaFields) {
         let mut builder = SchemaBuilder::new();
         let id_field = builder.add_text_field(INTERNAL_ID_FIELD, STRING | STORED);
+        let id_hash_field = if !self.vector_fields.is_empty() {
+            Some(builder.add_u64_field(INTERNAL_ID_HASH_FIELD, FAST))
+        } else {
+            None
+        };
         let source_field = if self.source_enabled {
             Some(builder.add_text_field(INTERNAL_SOURCE_FIELD, STORED))
         } else {
@@ -242,6 +261,7 @@ impl IndexMapping {
         let schema = builder.build();
         let handles = SchemaFields {
             id_field,
+            id_hash_field,
             source_field,
             field_names_field,
             fields: field_handles,
@@ -278,6 +298,18 @@ impl IndexMapping {
                 field_obj.insert("fields".to_string(), Value::Object(sub_map));
             }
             insert_nested_property(&mut props_root, &primary.name, Value::Object(field_obj));
+        }
+
+        for (vname, vspec) in &self.vector_fields {
+            insert_nested_property(
+                &mut props_root,
+                vname,
+                json!({
+                    "type": "dense_vector",
+                    "dims": vspec.dims,
+                    "similarity": vspec.similarity.as_str()
+                }),
+            );
         }
 
         let mut root = Map::new();
@@ -327,6 +359,22 @@ impl IndexMapping {
                 );
             }
         }
+
+        for vname in self.vector_fields.keys() {
+            let entry = out
+                .entry(vname.clone())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(type_map) = entry {
+                type_map.insert(
+                    "dense_vector".to_string(),
+                    json!({
+                        "type": "dense_vector",
+                        "searchable": true,
+                        "aggregatable": false,
+                    }),
+                );
+            }
+        }
     }
 }
 
@@ -357,6 +405,7 @@ fn insert_nested_property(root: &mut Map<String, Value>, dotted_path: &str, leaf
 #[derive(Debug, Clone)]
 pub struct SchemaFields {
     pub id_field: Field,
+    pub id_hash_field: Option<Field>,
     pub source_field: Option<Field>,
     pub field_names_field: Field,
     pub fields: BTreeMap<String, Field>,
@@ -367,6 +416,7 @@ fn parse_properties(
     props: &Map<String, Value>,
     fields: &mut BTreeMap<String, FieldType>,
     primary_fields: &mut BTreeMap<String, FieldMapping>,
+    vector_fields: &mut BTreeMap<String, VectorFieldSpec>,
     flexible_prefixes: &mut Vec<String>,
 ) -> EngineResult<()> {
     for (raw_name, def) in props {
@@ -417,8 +467,41 @@ fn parse_properties(
                 nested_map,
                 fields,
                 primary_fields,
+                vector_fields,
                 flexible_prefixes,
             )?;
+            continue;
+        }
+
+        // Dense vector fields (`type: "dense_vector"`)
+        if type_opt == Some("dense_vector") {
+            let dims = def_obj
+                .get("dims")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| {
+                    EngineError::MapperParsing(format!(
+                        "dense_vector field [{full_name}] must specify positive integer [dims]"
+                    ))
+                })? as usize;
+            if dims == 0 || dims > 4096 {
+                return Err(EngineError::MapperParsing(format!(
+                    "dense_vector [{full_name}] dims must be between 1 and 4096, got [{dims}]"
+                )));
+            }
+            let similarity = match def_obj.get("similarity").and_then(|v| v.as_str()) {
+                Some(s) => VectorSimilarity::from_es_str(s)?,
+                None => VectorSimilarity::Cosine,
+            };
+            let mut spec = VectorFieldSpec::new(dims, similarity);
+            if let Some(opts) = def_obj.get("index_options").and_then(|v| v.as_object()) {
+                if let Some(m) = opts.get("m").and_then(|v| v.as_u64()) {
+                    spec.m = (m as usize).clamp(4, 64);
+                }
+                if let Some(ef) = opts.get("ef_construction").and_then(|v| v.as_u64()) {
+                    spec.ef_construction = (ef as usize).clamp(16, 1024);
+                }
+            }
+            vector_fields.insert(full_name, spec);
             continue;
         }
 
@@ -568,27 +651,31 @@ fn infer_value_field(
     }
 }
 
-/// Convert a `serde_json::Value` document into a `TantivyDocument` using a zero-intermediate-Vec
-/// recursive visitor with a single reusable path buffer.
+/// Convert a `serde_json::Value` document into a `TantivyDocument` plus extracted `dense_vector`
+/// payloads using a zero-intermediate-Vec recursive visitor with a single reusable path buffer.
 pub fn json_to_tantivy_doc(
     id: &str,
     source_json: &Value,
     raw_source: &str,
     mapping: &IndexMapping,
     handles: &SchemaFields,
-) -> EngineResult<(TantivyDocument, Vec<String>)> {
+) -> EngineResult<(TantivyDocument, Vec<String>, Vec<(String, Vec<f32>)>)> {
     let obj = source_json.as_object().ok_or_else(|| {
         EngineError::MapperParsing("document body must be a JSON object".to_string())
     })?;
 
     let mut doc = TantivyDocument::new();
     doc.add_text(handles.id_field, id);
+    if let Some(ihf) = handles.id_hash_field {
+        doc.add_u64(ihf, fxhash::hash64(id.as_bytes()));
+    }
     if let Some(sf) = handles.source_field {
         doc.add_text(sf, raw_source);
     }
 
     let mut path_buf = String::with_capacity(64);
     let mut unknown_fields: Vec<String> = Vec::new();
+    let mut vectors: Vec<(String, Vec<f32>)> = Vec::new();
     visit_serde_object(
         obj,
         &mut path_buf,
@@ -596,9 +683,10 @@ pub fn json_to_tantivy_doc(
         handles,
         &mut doc,
         &mut unknown_fields,
+        &mut vectors,
     )?;
 
-    Ok((doc, unknown_fields))
+    Ok((doc, unknown_fields, vectors))
 }
 
 fn visit_serde_object(
@@ -608,6 +696,7 @@ fn visit_serde_object(
     handles: &SchemaFields,
     doc: &mut TantivyDocument,
     unknown_fields: &mut Vec<String>,
+    vectors: &mut Vec<(String, Vec<f32>)>,
 ) -> EngineResult<()> {
     let base_len = path_buf.len();
     for (k, v) in obj {
@@ -616,12 +705,30 @@ fn visit_serde_object(
         }
         path_buf.push_str(k);
 
+        if let Some(vspec) = mapping.vector_fields.get(path_buf.as_str()) {
+            if !v.is_null() {
+                let vec_data = parse_serde_dense_vector(path_buf.as_str(), v, *vspec)?;
+                doc.add_text(handles.field_names_field, path_buf.as_str());
+                vectors.push((path_buf.clone(), vec_data));
+            }
+            path_buf.truncate(base_len);
+            continue;
+        }
+
         match v {
             Value::Null => {}
             Value::Object(nested) => {
                 if !nested.is_empty() {
                     doc.add_text(handles.field_names_field, path_buf.as_str());
-                    visit_serde_object(nested, path_buf, mapping, handles, doc, unknown_fields)?;
+                    visit_serde_object(
+                        nested,
+                        path_buf,
+                        mapping,
+                        handles,
+                        doc,
+                        unknown_fields,
+                        vectors,
+                    )?;
                 }
             }
             Value::Array(items) => {
@@ -638,6 +745,7 @@ fn visit_serde_object(
                                     handles,
                                     doc,
                                     unknown_fields,
+                                    vectors,
                                 )?;
                             }
                         }
@@ -669,6 +777,40 @@ fn visit_serde_object(
         path_buf.truncate(base_len);
     }
     Ok(())
+}
+
+fn parse_serde_dense_vector(
+    field_name: &str,
+    value: &Value,
+    spec: VectorFieldSpec,
+) -> EngineResult<Vec<f32>> {
+    let arr = value.as_array().ok_or_else(|| {
+        EngineError::MapperParsing(format!(
+            "dense_vector field [{field_name}] must be a JSON array of numbers"
+        ))
+    })?;
+    if arr.len() != spec.dims {
+        return Err(EngineError::MapperParsing(format!(
+            "dense_vector field [{field_name}] dimension mismatch: expected [{}], got [{}]",
+            spec.dims,
+            arr.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(spec.dims);
+    for item in arr {
+        let f = item.as_f64().ok_or_else(|| {
+            EngineError::MapperParsing(format!(
+                "dense_vector field [{field_name}] elements must be numbers"
+            ))
+        })? as f32;
+        if !f.is_finite() {
+            return Err(EngineError::MapperParsing(format!(
+                "dense_vector field [{field_name}] elements must be finite"
+            )));
+        }
+        out.push(f);
+    }
+    Ok(out)
 }
 
 #[inline]
@@ -708,13 +850,13 @@ fn index_serde_leaf(
 
 /// Zero-copy fast path for `_bulk` ingestion: parses raw NDJSON line bytes via
 /// `simd_json::to_borrowed_value` (borrowing string keys/values directly from the buffer) and
-/// builds a `TantivyDocument` without `serde_json::Value` or `serde_json::to_string`.
+/// builds a `TantivyDocument` + extracted `dense_vector` payloads without `serde_json::Value`.
 pub fn raw_json_bytes_to_tantivy_doc(
     id: &str,
     raw_line: &[u8],
     mapping: &IndexMapping,
     handles: &SchemaFields,
-) -> EngineResult<TantivyDocument> {
+) -> EngineResult<(TantivyDocument, Vec<(String, Vec<f32>)>)> {
     let raw_str = std::str::from_utf8(raw_line)
         .map_err(|e| EngineError::QueryParsing(format!("invalid UTF-8 in document JSON: {e}")))?;
 
@@ -730,13 +872,62 @@ pub fn raw_json_bytes_to_tantivy_doc(
 
     let mut doc = TantivyDocument::new();
     doc.add_text(handles.id_field, id);
+    if let Some(ihf) = handles.id_hash_field {
+        doc.add_u64(ihf, fxhash::hash64(id.as_bytes()));
+    }
     if let Some(sf) = handles.source_field {
         doc.add_text(sf, raw_str);
     }
 
     let mut path_buf = String::with_capacity(64);
-    visit_borrowed_object(obj.as_ref(), &mut path_buf, mapping, handles, &mut doc)?;
-    Ok(doc)
+    let mut vectors: Vec<(String, Vec<f32>)> = Vec::new();
+    visit_borrowed_object(
+        obj.as_ref(),
+        &mut path_buf,
+        mapping,
+        handles,
+        &mut doc,
+        &mut vectors,
+    )?;
+    Ok((doc, vectors))
+}
+
+fn parse_borrowed_dense_vector(
+    field_name: &str,
+    value: &BorrowedValue<'_>,
+    spec: VectorFieldSpec,
+) -> EngineResult<Vec<f32>> {
+    let BorrowedValue::Array(items) = value else {
+        return Err(EngineError::MapperParsing(format!(
+            "dense_vector field [{field_name}] must be a JSON array of numbers"
+        )));
+    };
+    if items.len() != spec.dims {
+        return Err(EngineError::MapperParsing(format!(
+            "dense_vector field [{field_name}] dimension mismatch: expected [{}], got [{}]",
+            spec.dims,
+            items.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(spec.dims);
+    for item in items.iter() {
+        let f = item
+            .as_f64()
+            .or_else(|| item.as_i64().map(|i| i as f64))
+            .or_else(|| item.as_u64().map(|u| u as f64))
+            .ok_or_else(|| {
+                EngineError::MapperParsing(format!(
+                    "dense_vector field [{field_name}] elements must be numbers"
+                ))
+            })? as f32;
+        if !f.is_finite() {
+            return Err(EngineError::MapperParsing(format!(
+                "dense_vector field [{field_name}] elements must be finite"
+            )));
+        }
+        out.push(f);
+    }
+    Ok(out)
 }
 
 fn visit_borrowed_object(
@@ -745,11 +936,23 @@ fn visit_borrowed_object(
     mapping: &IndexMapping,
     handles: &SchemaFields,
     doc: &mut TantivyDocument,
+    vectors: &mut Vec<(String, Vec<f32>)>,
 ) -> EngineResult<()> {
     let base_len = path_buf.len();
+    let has_vectors = !mapping.vector_fields.is_empty();
     for (k, v) in obj.iter() {
         let key_str: &str = k.as_ref();
         if base_len == 0 {
+            if has_vectors {
+                if let Some(&vspec) = mapping.vector_fields.get(key_str) {
+                    if !matches!(v, BorrowedValue::Static(simd_json::StaticNode::Null)) {
+                        let vec_data = parse_borrowed_dense_vector(key_str, v, vspec)?;
+                        doc.add_text(handles.field_names_field, key_str);
+                        vectors.push((key_str.to_string(), vec_data));
+                    }
+                    continue;
+                }
+            }
             // Fast path: top-level field needs zero copy into `path_buf` for leaf values!
             match v {
                 BorrowedValue::Static(simd_json::StaticNode::Null) => {}
@@ -757,7 +960,14 @@ fn visit_borrowed_object(
                     if !nested.is_empty() {
                         doc.add_text(handles.field_names_field, key_str);
                         path_buf.push_str(key_str);
-                        visit_borrowed_object(nested.as_ref(), path_buf, mapping, handles, doc)?;
+                        visit_borrowed_object(
+                            nested.as_ref(),
+                            path_buf,
+                            mapping,
+                            handles,
+                            doc,
+                            vectors,
+                        )?;
                         path_buf.truncate(0);
                     }
                 }
@@ -775,6 +985,7 @@ fn visit_borrowed_object(
                                         mapping,
                                         handles,
                                         doc,
+                                        vectors,
                                     )?;
                                     path_buf.truncate(0);
                                 }
@@ -794,12 +1005,30 @@ fn visit_borrowed_object(
 
         path_buf.push('.');
         path_buf.push_str(key_str);
+        if has_vectors {
+            if let Some(&vspec) = mapping.vector_fields.get(path_buf.as_str()) {
+                if !matches!(v, BorrowedValue::Static(simd_json::StaticNode::Null)) {
+                    let vec_data = parse_borrowed_dense_vector(path_buf.as_str(), v, vspec)?;
+                    doc.add_text(handles.field_names_field, path_buf.as_str());
+                    vectors.push((path_buf.clone(), vec_data));
+                }
+                path_buf.truncate(base_len);
+                continue;
+            }
+        }
         match v {
             BorrowedValue::Static(simd_json::StaticNode::Null) => {}
             BorrowedValue::Object(nested) => {
                 if !nested.is_empty() {
                     doc.add_text(handles.field_names_field, path_buf.as_str());
-                    visit_borrowed_object(nested.as_ref(), path_buf, mapping, handles, doc)?;
+                    visit_borrowed_object(
+                        nested.as_ref(),
+                        path_buf,
+                        mapping,
+                        handles,
+                        doc,
+                        vectors,
+                    )?;
                 }
             }
             BorrowedValue::Array(items) => {
@@ -815,6 +1044,7 @@ fn visit_borrowed_object(
                                     mapping,
                                     handles,
                                     doc,
+                                    vectors,
                                 )?;
                             }
                         }

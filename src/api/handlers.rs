@@ -515,7 +515,8 @@ pub fn execute_cached_search_response(
     }
 
     let cache = &req.engine.query_cache;
-    let can_cache = !runtimes.is_empty() && cache.is_cacheable(req.body);
+    let any_dirty = runtimes.iter().any(|rt| rt.is_dirty());
+    let can_cache = !runtimes.is_empty() && !any_dirty && cache.is_cacheable(req.body);
     let (generations, cache_hash) = if can_cache {
         let mut gens: Vec<(String, u64)> = Vec::with_capacity(runtimes.len());
         for rt in &runtimes {

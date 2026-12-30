@@ -11,9 +11,11 @@ use tantivy::schema::{IndexRecordOption, Schema, Value as TantivyValue};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
 use tracing::debug;
 
+use crate::engine::filter_cache::SegmentFilterCache;
 use crate::engine::storage::IndexStorage;
 use crate::error::{EngineError, EngineResult};
 use crate::mapping::{json_to_tantivy_doc, DynamicMode, IndexMapping, SchemaFields};
+use crate::vector::VectorStore;
 
 const SEQ_NO_MASK: u64 = (1u64 << 40) - 1;
 
@@ -67,6 +69,9 @@ pub struct IndexRuntime {
     pub mapping: IndexMapping,
     pub index: Index,
     pub reader: IndexReader,
+    pub vectors: VectorStore,
+    pub filter_cache: Arc<SegmentFilterCache>,
+    pub searchable_write_buffer: bool,
     writer: Mutex<IndexWriter>,
     uncommitted_docs: RwLock<HashMap<String, Option<String>>>,
     doc_versions: RwLock<FxHashMap<u64, u64>>,
@@ -83,6 +88,7 @@ impl IndexRuntime {
         mapping: IndexMapping,
         storage: &dyn IndexStorage,
         writer_memory_bytes: usize,
+        searchable_write_buffer: bool,
     ) -> EngineResult<Self> {
         let (schema, handles) = mapping.build_tantivy_schema();
         let index = storage.create_index(&name, schema.clone())?;
@@ -94,6 +100,8 @@ impl IndexRuntime {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
 
+        let vectors = VectorStore::from_specs(&mapping.vector_fields);
+
         Ok(Self {
             name,
             schema,
@@ -101,6 +109,9 @@ impl IndexRuntime {
             mapping,
             index,
             reader,
+            vectors,
+            filter_cache: Arc::new(SegmentFilterCache::new(512)),
+            searchable_write_buffer,
             writer: Mutex::new(writer),
             uncommitted_docs: RwLock::new(HashMap::new()),
             doc_versions: RwLock::new(FxHashMap::default()),
@@ -108,6 +119,42 @@ impl IndexRuntime {
             dirty: AtomicBool::new(false),
             reader_generation: AtomicU64::new(1),
         })
+    }
+
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Fast single-atomic check whether this index currently has uncommitted changes that must be
+    /// overlaid during `_search` / `_count`.
+    #[inline]
+    pub fn has_searchable_buffer(&self) -> bool {
+        self.searchable_write_buffer && self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of entries currently staged in `uncommitted_docs`.
+    #[inline]
+    pub fn uncommitted_len(&self) -> usize {
+        if !self.dirty.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.uncommitted_docs
+            .read()
+            .map(|g| g.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns a snapshot of staged uncommitted documents & tombstones (`None` = deleted).
+    pub fn uncommitted_snapshot(&self) -> EngineResult<Vec<(String, Option<String>)>> {
+        let guard = self
+            .uncommitted_docs
+            .read()
+            .map_err(|_| EngineError::Internal("uncommitted_docs lock poisoned".to_string()))?;
+        Ok(guard
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
     }
 
     #[inline]
@@ -124,6 +171,14 @@ impl IndexRuntime {
     fn reload_reader(&self) -> EngineResult<()> {
         self.reader.reload()?;
         self.reader_generation.fetch_add(1, Ordering::AcqRel);
+        let live_segs: Vec<tantivy::SegmentId> = self
+            .reader
+            .searcher()
+            .segment_readers()
+            .iter()
+            .map(|r| r.segment_id())
+            .collect();
+        self.filter_cache.retain_segments(&live_segs);
         Ok(())
     }
 
@@ -340,12 +395,14 @@ impl IndexRuntime {
         refresh_immediately: bool,
         check: ConcurrencyCheck,
     ) -> EngineResult<(bool, DocMeta)> {
-        let raw_source = if self.mapping.source_enabled {
+        let need_raw = self.mapping.source_enabled
+            || (self.searchable_write_buffer && !refresh_immediately);
+        let raw_source = if need_raw {
             serde_json::to_string(source).map_err(|e| EngineError::Internal(e.to_string()))?
         } else {
             String::new()
         };
-        let (doc, unknown_fields) =
+        let (doc, unknown_fields, doc_vectors) =
             json_to_tantivy_doc(id, source, &raw_source, &self.mapping, &self.handles)?;
         if !unknown_fields.is_empty() {
             debug!(
@@ -362,6 +419,9 @@ impl IndexRuntime {
             .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
 
         self.verify_concurrency(id, check)?;
+        if !doc_vectors.is_empty() {
+            self.vectors.upsert_vectors(id, &doc_vectors)?;
+        }
         let (existed, meta) = self.record_doc_version(id);
 
         if existed {
@@ -379,13 +439,13 @@ impl IndexRuntime {
             })?;
             pending.clear();
         } else {
-            self.dirty.store(true, Ordering::Release);
-            if self.mapping.source_enabled {
+            if self.mapping.source_enabled || self.searchable_write_buffer {
                 let mut pending = self.uncommitted_docs.write().map_err(|_| {
                     EngineError::Internal("uncommitted_docs lock poisoned".to_string())
                 })?;
                 pending.insert(id.to_string(), Some(raw_source));
             }
+            self.dirty.store(true, Ordering::Release);
         }
 
         Ok((existed, meta))
@@ -397,12 +457,14 @@ impl IndexRuntime {
         source: &Value,
         refresh_immediately: bool,
     ) -> EngineResult<DocMeta> {
-        let raw_source = if self.mapping.source_enabled {
+        let need_raw = self.mapping.source_enabled
+            || (self.searchable_write_buffer && !refresh_immediately);
+        let raw_source = if need_raw {
             serde_json::to_string(source).map_err(|e| EngineError::Internal(e.to_string()))?
         } else {
             String::new()
         };
-        let (doc, _) =
+        let (doc, _, doc_vectors) =
             json_to_tantivy_doc(id, source, &raw_source, &self.mapping, &self.handles)?;
 
         let mut writer = self
@@ -418,6 +480,9 @@ impl IndexRuntime {
             )));
         }
 
+        if !doc_vectors.is_empty() {
+            self.vectors.upsert_vectors(id, &doc_vectors)?;
+        }
         writer.add_document(doc)?;
         let (_, meta) = self.record_doc_version(id);
 
@@ -430,13 +495,13 @@ impl IndexRuntime {
             })?;
             pending.clear();
         } else {
-            self.dirty.store(true, Ordering::Release);
-            if self.mapping.source_enabled {
+            if self.mapping.source_enabled || self.searchable_write_buffer {
                 let mut pending = self.uncommitted_docs.write().map_err(|_| {
                     EngineError::Internal("uncommitted_docs lock poisoned".to_string())
                 })?;
                 pending.insert(id.to_string(), Some(raw_source));
             }
+            self.dirty.store(true, Ordering::Release);
         }
 
         Ok(meta)
@@ -479,9 +544,12 @@ impl IndexRuntime {
 
         let raw_source =
             serde_json::to_string(&merged).map_err(|e| EngineError::Internal(e.to_string()))?;
-        let (doc, _) =
+        let (doc, _, doc_vectors) =
             json_to_tantivy_doc(id, &merged, &raw_source, &self.mapping, &self.handles)?;
 
+        if !doc_vectors.is_empty() {
+            self.vectors.upsert_vectors(id, &doc_vectors)?;
+        }
         if existed {
             let id_term = Term::from_field_text(self.handles.id_field, id);
             writer.delete_term(id_term);
@@ -498,11 +566,11 @@ impl IndexRuntime {
             })?;
             pending.clear();
         } else {
-            self.dirty.store(true, Ordering::Release);
             let mut pending = self.uncommitted_docs.write().map_err(|_| {
                 EngineError::Internal("uncommitted_docs lock poisoned".to_string())
             })?;
             pending.insert(id.to_string(), Some(raw_source));
+            self.dirty.store(true, Ordering::Release);
         }
 
         Ok((existed, meta, merged))
@@ -521,6 +589,9 @@ impl IndexRuntime {
 
         let id_term = Term::from_field_text(self.handles.id_field, id);
         writer.delete_term(id_term);
+        if !self.vectors.is_empty() {
+            self.vectors.delete_doc(id);
+        }
 
         if refresh_immediately {
             writer.commit()?;
@@ -532,8 +603,7 @@ impl IndexRuntime {
                 .map_err(|_| EngineError::Internal("uncommitted_docs lock poisoned".to_string()))?;
             pending.clear();
         } else {
-            self.dirty.store(true, Ordering::Release);
-            if self.mapping.source_enabled {
+            if self.mapping.source_enabled || self.searchable_write_buffer {
                 let mut pending = self
                     .uncommitted_docs
                     .write()
@@ -542,6 +612,7 @@ impl IndexRuntime {
                     })?;
                 pending.insert(id.to_string(), None);
             }
+            self.dirty.store(true, Ordering::Release);
         }
 
         Ok((true, meta))
@@ -596,13 +667,15 @@ impl IndexRuntime {
                 pending.clear();
             }
         } else if mutated {
-            self.dirty.store(true, Ordering::Release);
-            if !staged_docs.is_empty() && self.mapping.source_enabled {
+            if !staged_docs.is_empty()
+                && (self.mapping.source_enabled || self.searchable_write_buffer)
+            {
                 let mut pending = self.uncommitted_docs.write().map_err(|_| {
                     EngineError::Internal("uncommitted_docs lock poisoned".to_string())
                 })?;
                 pending.extend(staged_docs);
             }
+            self.dirty.store(true, Ordering::Release);
         }
 
         Ok(result)
@@ -748,8 +821,12 @@ impl<'a> BulkWriterContext<'a> {
         &mut self,
         id: &str,
         doc: TantivyDocument,
+        vectors: &[(String, Vec<f32>)],
         stage_raw: Option<&str>,
     ) -> EngineResult<(bool, DocMeta)> {
+        if !vectors.is_empty() {
+            self.runtime.vectors.upsert_vectors(id, vectors)?;
+        }
         let (existed, meta) = self.record_version(id);
         if existed {
             let id_term = Term::from_field_text(self.runtime.handles.id_field, id);
@@ -767,6 +844,7 @@ impl<'a> BulkWriterContext<'a> {
         &mut self,
         id: &str,
         doc: TantivyDocument,
+        vectors: &[(String, Vec<f32>)],
         stage_raw: Option<&str>,
     ) -> EngineResult<DocMeta> {
         let key = hash64(id.as_bytes());
@@ -776,21 +854,21 @@ impl<'a> BulkWriterContext<'a> {
                 id
             )));
         }
-        let (_, meta) = self.upsert_prebuilt(id, doc, stage_raw)?;
+        let (_, meta) = self.upsert_prebuilt(id, doc, vectors, stage_raw)?;
         Ok(meta)
     }
 
     pub fn upsert(&mut self, id: &str, source: &Value) -> EngineResult<(bool, DocMeta)> {
         let raw_source =
             serde_json::to_string(source).map_err(|e| EngineError::Internal(e.to_string()))?;
-        let (doc, _) = json_to_tantivy_doc(
+        let (doc, _, vectors) = json_to_tantivy_doc(
             id,
             source,
             &raw_source,
             &self.runtime.mapping,
             &self.runtime.handles,
         )?;
-        self.upsert_prebuilt(id, doc, Some(&raw_source))
+        self.upsert_prebuilt(id, doc, &vectors, Some(&raw_source))
     }
 
     pub fn delete(&mut self, id: &str) -> EngineResult<(bool, DocMeta)> {
@@ -808,6 +886,9 @@ impl<'a> BulkWriterContext<'a> {
         };
         let id_term = Term::from_field_text(self.runtime.handles.id_field, id);
         self.writer.delete_term(id_term);
+        if !self.runtime.vectors.is_empty() {
+            self.runtime.vectors.delete_doc(id);
+        }
         self.staged_docs.insert(id.to_string(), None);
         self.mutated = true;
         Ok((
@@ -910,6 +991,7 @@ impl ManagedIndex {
         first_doc: &Value,
         storage: &dyn IndexStorage,
         writer_memory_bytes: usize,
+        searchable_write_buffer: bool,
     ) -> EngineResult<Arc<IndexRuntime>> {
         if let Some(rt) = self.runtime_if_ready()? {
             return Ok(rt);
@@ -932,6 +1014,7 @@ impl ManagedIndex {
                     mapping,
                     storage,
                     writer_memory_bytes,
+                    searchable_write_buffer,
                 )?);
                 *guard = IndexLifecycle::Ready(Arc::clone(&rt));
                 Ok(rt)

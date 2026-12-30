@@ -20,6 +20,9 @@ pub struct EngineConfig {
     pub auto_refresh_interval: Option<Duration>,
     /// Maximum number of cached search responses across all shards (`0` disables cache).
     pub query_cache_max_entries: usize,
+    /// When `true` (default), uncommitted writes/deletes in the write buffer are immediately
+    /// visible to `_search` and `_count` before `_refresh` / commit.
+    pub searchable_write_buffer: bool,
 }
 
 impl Default for EngineConfig {
@@ -30,6 +33,7 @@ impl Default for EngineConfig {
             writer_memory_bytes: 15_000_000,
             auto_refresh_interval: Some(Duration::from_millis(1000)),
             query_cache_max_entries: 1024,
+            searchable_write_buffer: true,
         }
     }
 }
@@ -119,6 +123,7 @@ impl Engine {
                         mapping,
                         self.storage.as_ref(),
                         self.config.writer_memory_bytes,
+                        self.config.searchable_write_buffer,
                     )?;
                     ManagedIndex::new_ready(runtime, req.settings)
                 }
@@ -330,6 +335,7 @@ impl Engine {
             first_doc,
             self.storage.as_ref(),
             self.config.writer_memory_bytes,
+            self.config.searchable_write_buffer,
         )
     }
 
