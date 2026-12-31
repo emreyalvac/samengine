@@ -98,22 +98,56 @@ impl Engine {
         }
     }
 
-    pub fn create_index(&self, name: &str, req: CreateIndexRequest) -> EngineResult<()> {
+    pub fn create_index(&self, name: &str, mut req: CreateIndexRequest) -> EngineResult<()> {
         validate_index_name(name)?;
+
+        // Apply matching stored `_index_template` or legacy `_template` defaults when omitted.
+        self.apply_matching_templates(name, &mut req);
 
         let mapping_opt = IndexMapping::from_spec(req.mappings.as_ref())?;
         let dynamic = IndexMapping::dynamic_from_spec(req.mappings.as_ref())?;
         let source_enabled = IndexMapping::source_enabled_from_spec(req.mappings.as_ref());
         let initial_aliases = req.aliases.clone();
+        if let Some(ref alias_map) = initial_aliases {
+            for alias_name in alias_map.keys() {
+                validate_index_name(alias_name)?;
+                if alias_name == name {
+                    return Err(EngineError::InvalidIndexName(
+                        alias_name.clone(),
+                        "an index exists with the same name as the alias".to_string(),
+                    ));
+                }
+            }
+        }
 
         {
             let mut guard = self
                 .indices
                 .write()
                 .map_err(|_| EngineError::Internal("index registry lock poisoned".to_string()))?;
+            let mut alias_guard = self
+                .aliases
+                .write()
+                .map_err(|_| EngineError::Internal("aliases lock poisoned".to_string()))?;
 
             if guard.contains_key(name) {
                 return Err(EngineError::IndexAlreadyExists(name.to_string()));
+            }
+            if alias_guard.contains_key(name) {
+                return Err(EngineError::InvalidIndexName(
+                    name.to_string(),
+                    "already exists as alias".to_string(),
+                ));
+            }
+            if let Some(ref alias_map) = initial_aliases {
+                for alias_name in alias_map.keys() {
+                    if guard.contains_key(alias_name) {
+                        return Err(EngineError::InvalidIndexName(
+                            alias_name.clone(),
+                            "an index exists with the same name as the alias".to_string(),
+                        ));
+                    }
+                }
             }
 
             let managed = match mapping_opt {
@@ -136,23 +170,116 @@ impl Engine {
             };
 
             guard.insert(name.to_string(), Arc::new(managed));
-        }
-
-        if let Some(alias_map) = initial_aliases {
-            for alias_name in alias_map.keys() {
-                self.add_alias(name, alias_name)?;
+            if let Some(alias_map) = initial_aliases {
+                for alias_name in alias_map.keys() {
+                    alias_guard
+                        .entry(alias_name.clone())
+                        .or_default()
+                        .insert(name.to_string());
+                }
             }
         }
 
         Ok(())
     }
 
-    pub fn delete_index(&self, name: &str) -> EngineResult<()> {
-        let targets = self.resolve_index_names(name)?;
-        if targets.is_empty() {
-            return Err(EngineError::IndexNotFound(name.to_string()));
+    fn apply_matching_templates(&self, index_name: &str, req: &mut CreateIndexRequest) {
+        // Check composable `_index_template` first (highest priority wins), then legacy `_template`
+        // (all matching legacy templates merge in ascending `order`, with request fields winning).
+        let mut composable: Vec<(i64, Value)> = Vec::new();
+        if let Ok(g) = self.index_templates.read() {
+            for tpl in g.values() {
+                let matches = tpl
+                    .get("index_patterns")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(|p| p.as_str())
+                            .any(|pat| wildcard_match(pat, index_name))
+                    });
+                if matches {
+                    let prio = tpl.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if let Some(inner) = tpl.get("template") {
+                        composable.push((prio, inner.clone()));
+                    }
+                }
+            }
         }
 
+        let ordered_templates: Vec<Value> = if !composable.is_empty() {
+            composable.sort_by_key(|(prio, _)| *prio);
+            composable.pop().into_iter().map(|(_, v)| v).collect()
+        } else {
+            let mut legacy: Vec<(i64, Value)> = Vec::new();
+            if let Ok(g) = self.templates.read() {
+                for tpl in g.values() {
+                    let matches = tpl
+                        .get("index_patterns")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .filter_map(|p| p.as_str())
+                                .any(|pat| wildcard_match(pat, index_name))
+                        });
+                    if matches {
+                        let order = tpl.get("order").and_then(|v| v.as_i64()).unwrap_or(0);
+                        legacy.push((order, tpl.clone()));
+                    }
+                }
+            }
+            legacy.sort_by_key(|(order, _)| *order);
+            legacy.into_iter().map(|(_, v)| v).collect()
+        };
+
+        if ordered_templates.is_empty() {
+            return;
+        }
+
+        let mut merged_settings = Value::Object(serde_json::Map::new());
+        let mut has_tpl_settings = false;
+        let mut merged_mappings = Value::Object(serde_json::Map::new());
+        let mut has_tpl_mappings = false;
+
+        for tpl in &ordered_templates {
+            if let Some(s) = tpl.get("settings") {
+                crate::engine::index::merge_json_objects(&mut merged_settings, s);
+                has_tpl_settings = true;
+            }
+            if let Some(m) = tpl.get("mappings") {
+                crate::engine::index::merge_json_objects(&mut merged_mappings, m);
+                has_tpl_mappings = true;
+            }
+        }
+
+        if has_tpl_settings {
+            if let Some(ref req_settings) = req.settings {
+                crate::engine::index::merge_json_objects(&mut merged_settings, req_settings);
+            }
+            req.settings = Some(merged_settings);
+        }
+
+        if has_tpl_mappings {
+            if let Some(ref req_mappings) = req.mappings {
+                if let Ok(req_val) = serde_json::to_value(req_mappings) {
+                    if let Value::Object(req_map) = req_val {
+                        let filtered: serde_json::Map<String, Value> = req_map
+                            .into_iter()
+                            .filter(|(_, v)| !v.is_null())
+                            .collect();
+                        crate::engine::index::merge_json_objects(
+                            &mut merged_mappings,
+                            &Value::Object(filtered),
+                        );
+                    }
+                }
+            }
+            if let Ok(spec) = serde_json::from_value(merged_mappings) {
+                req.mappings = Some(spec);
+            }
+        }
+    }
+
+    pub fn delete_index(&self, name: &str) -> EngineResult<()> {
         let mut guard = self
             .indices
             .write()
@@ -161,6 +288,40 @@ impl Engine {
             .aliases
             .write()
             .map_err(|_| EngineError::Internal("aliases lock poisoned".to_string()))?;
+
+        // Resolve ONLY concrete indices (matching Elasticsearch: `DELETE /{alias}` is rejected
+        // rather than silently deleting the underlying concrete index).
+        let parts: Vec<&str> = name
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut targets: BTreeSet<String> = BTreeSet::new();
+        for part in parts {
+            if part == "*" || part == "_all" {
+                targets.extend(guard.keys().cloned());
+            } else if let Some(neg) = part.strip_prefix('-') {
+                targets.retain(|idx| !wildcard_match(neg, idx));
+            } else if part.contains('*') || part.contains('?') {
+                for idx in guard.keys() {
+                    if wildcard_match(part, idx) {
+                        targets.insert(idx.clone());
+                    }
+                }
+            } else if guard.contains_key(part) {
+                targets.insert(part.to_string());
+            } else if alias_guard.contains_key(part) {
+                return Err(EngineError::IllegalArgument(format!(
+                    "The provided expression [{part}] matches an alias, specify the corresponding concrete indices instead."
+                )));
+            } else {
+                return Err(EngineError::IndexNotFound(part.to_string()));
+            }
+        }
+
+        if targets.is_empty() {
+            return Err(EngineError::IndexNotFound(name.to_string()));
+        }
 
         for target in &targets {
             if guard.remove(target).is_some() {
@@ -175,9 +336,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Resolves a single target name (concrete index or alias) to a concrete `ManagedIndex`.
-    /// Used for single-document writes and direct lookups.
-    pub fn get_index(&self, name: &str) -> EngineResult<Arc<ManagedIndex>> {
+    /// Resolves a single target name (concrete index or single-target alias) to a concrete
+    /// `ManagedIndex`. Rejects ambiguous multi-index aliases for write operations.
+    pub fn get_write_index(&self, name: &str) -> EngineResult<Arc<ManagedIndex>> {
         {
             let guard = self
                 .indices
@@ -188,15 +349,22 @@ impl Engine {
             }
         }
 
-        // Check aliases
         let target_name = {
             let alias_guard = self
                 .aliases
                 .read()
                 .map_err(|_| EngineError::Internal("aliases lock poisoned".to_string()))?;
-            alias_guard
-                .get(name)
-                .and_then(|set| set.iter().next_back().cloned())
+            if let Some(set) = alias_guard.get(name) {
+                if set.len() > 1 {
+                    return Err(EngineError::IllegalArgument(format!(
+                        "alias [{name}] has more than one index associated with it ({:?}), can't execute a single index write",
+                        set.iter().collect::<Vec<_>>()
+                    )));
+                }
+                set.iter().next().cloned()
+            } else {
+                None
+            }
         };
 
         if let Some(concrete) = target_name {
@@ -210,6 +378,39 @@ impl Engine {
         }
 
         Err(EngineError::IndexNotFound(name.to_string()))
+    }
+
+    /// Resolves a single target name (concrete index or alias) to all backing `ManagedIndex`es
+    /// (for read point lookups like `GET /{alias}/_doc/{id}` across multi-index aliases).
+    pub fn get_indices_for_lookup(&self, name: &str) -> EngineResult<Vec<Arc<ManagedIndex>>> {
+        let guard = self
+            .indices
+            .read()
+            .map_err(|_| EngineError::Internal("index registry lock poisoned".to_string()))?;
+        if let Some(idx) = guard.get(name) {
+            return Ok(vec![Arc::clone(idx)]);
+        }
+        let alias_guard = self
+            .aliases
+            .read()
+            .map_err(|_| EngineError::Internal("aliases lock poisoned".to_string()))?;
+        if let Some(set) = alias_guard.get(name) {
+            let mut out = Vec::with_capacity(set.len());
+            for concrete in set.iter().rev() {
+                if let Some(idx) = guard.get(concrete) {
+                    out.push(Arc::clone(idx));
+                }
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        Err(EngineError::IndexNotFound(name.to_string()))
+    }
+
+    /// Resolves a single target name (concrete index or alias) to a concrete `ManagedIndex`.
+    pub fn get_index(&self, name: &str) -> EngineResult<Arc<ManagedIndex>> {
+        self.get_write_index(name)
     }
 
     /// Resolves an index pattern (exact name, alias, comma-separated list, `*`, `_all`, or wildcard
@@ -235,24 +436,25 @@ impl Engine {
             return Ok(guard.keys().cloned().collect());
         }
 
-        let mut has_wildcard = false;
         let mut exact_missing: Option<String> = None;
 
         for part in parts {
             if part == "*" || part == "_all" {
-                has_wildcard = true;
                 for name in guard.keys() {
                     matched.insert(name.clone());
                 }
                 continue;
             }
             if let Some(neg) = part.strip_prefix('-') {
-                has_wildcard = true;
                 matched.retain(|name| !wildcard_match(neg, name));
+                if let Some(backing) = alias_guard.get(neg) {
+                    for idx_name in backing {
+                        matched.remove(idx_name);
+                    }
+                }
                 continue;
             }
             if part.contains('*') || part.contains('?') {
-                has_wildcard = true;
                 for name in guard.keys() {
                     if wildcard_match(part, name) {
                         matched.insert(name.clone());
@@ -275,15 +477,13 @@ impl Engine {
                         matched.insert(idx_name.clone());
                     }
                 }
-            } else {
+            } else if exact_missing.is_none() {
                 exact_missing = Some(part.to_string());
             }
         }
 
-        if matched.is_empty() && !has_wildcard {
-            if let Some(missing) = exact_missing {
-                return Err(EngineError::IndexNotFound(missing));
-            }
+        if let Some(missing) = exact_missing {
+            return Err(EngineError::IndexNotFound(missing));
         }
 
         Ok(matched.into_iter().collect())
@@ -339,6 +539,19 @@ impl Engine {
         )
     }
 
+    pub fn apply_mapping_to_pending(
+        &self,
+        managed: &ManagedIndex,
+        spec: &crate::models::MappingsSpec,
+    ) -> EngineResult<Option<Arc<IndexRuntime>>> {
+        managed.apply_mapping_if_pending(
+            spec,
+            self.storage.as_ref(),
+            self.config.writer_memory_bytes,
+            self.config.searchable_write_buffer,
+        )
+    }
+
     pub fn refresh_index(&self, pattern: &str) -> EngineResult<()> {
         let targets = self.resolve_indices(pattern)?;
         for managed in targets {
@@ -384,9 +597,20 @@ impl Engine {
     // --- Alias Management ---
 
     pub fn add_alias(&self, index_pattern: &str, alias: &str) -> EngineResult<()> {
+        validate_index_name(alias)?;
         let targets = self.resolve_index_names(index_pattern)?;
         if targets.is_empty() {
             return Err(EngineError::IndexNotFound(index_pattern.to_string()));
+        }
+        let idx_guard = self
+            .indices
+            .read()
+            .map_err(|_| EngineError::Internal("index registry lock poisoned".to_string()))?;
+        if idx_guard.contains_key(alias) {
+            return Err(EngineError::InvalidIndexName(
+                alias.to_string(),
+                "an index exists with the same name as the alias".to_string(),
+            ));
         }
         let mut guard = self
             .aliases
@@ -602,6 +826,18 @@ fn validate_index_name(name: &str) -> EngineResult<()> {
             "index name must not be empty".to_string(),
         ));
     }
+    if name.len() > 255 {
+        return Err(EngineError::InvalidIndexName(
+            name.to_string(),
+            "index name must not exceed 255 bytes".to_string(),
+        ));
+    }
+    if name == "." || name == ".." {
+        return Err(EngineError::InvalidIndexName(
+            name.to_string(),
+            "index name must not be '.' or '..'".to_string(),
+        ));
+    }
     if name.starts_with('_') || name.starts_with('-') || name.starts_with('+') {
         return Err(EngineError::InvalidIndexName(
             name.to_string(),
@@ -609,6 +845,9 @@ fn validate_index_name(name: &str) -> EngineResult<()> {
         ));
     }
     if crate::simd::has_invalid_index_name_bytes(name.as_bytes())
+        || name
+            .bytes()
+            .any(|b| b == b'#' || b == b':' || b == 0x7f)
         || name.chars().any(|c| c.is_uppercase() || c.is_whitespace())
     {
         return Err(EngineError::InvalidIndexName(

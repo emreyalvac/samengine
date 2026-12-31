@@ -63,7 +63,7 @@ impl VectorSimilarity {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorFieldSpec {
     pub dims: usize,
     pub similarity: VectorSimilarity,
@@ -140,6 +140,12 @@ impl Ord for MaxCandidate {
     }
 }
 
+/// Collision-safe slot bucket keyed by 64-bit `_id` hash.
+enum HashSlot {
+    One(usize),
+    Many(Vec<usize>),
+}
+
 /// Contiguous SIMD HNSW + exact-scan index for a single `dense_vector` field.
 pub struct VectorFieldIndex {
     pub spec: VectorFieldSpec,
@@ -151,8 +157,10 @@ pub struct VectorFieldIndex {
     deleted: Vec<bool>,
     /// Active `_id` -> latest slot index.
     id_to_slot: FxHashMap<String, usize>,
-    /// Active `fxhash::hash64(_id)` -> latest slot index for zero-allocation filtered kNN.
-    hash_to_slot: FxHashMap<u64, usize>,
+    /// Active `fxhash::hash64(_id)` -> latest slot index(es) for zero-allocation filtered kNN.
+    hash_to_slot: FxHashMap<u64, HashSlot>,
+    /// Number of hash buckets currently containing >1 active slot.
+    hash_collisions: usize,
     /// Multi-layer adjacency lists: `neighbors[slot][level] = neighbor slots`.
     neighbors: Vec<Vec<Vec<u32>>>,
     entry_point: Option<u32>,
@@ -173,6 +181,7 @@ impl VectorFieldIndex {
             deleted: Vec::new(),
             id_to_slot: FxHashMap::default(),
             hash_to_slot: FxHashMap::default(),
+            hash_collisions: 0,
             neighbors: Vec::new(),
             entry_point: None,
             max_level: 0,
@@ -185,6 +194,65 @@ impl VectorFieldIndex {
     #[inline]
     pub fn live_count(&self) -> usize {
         self.live_count
+    }
+
+    #[inline]
+    pub fn total_slots(&self) -> usize {
+        self.slot_doc_ids.len()
+    }
+
+    #[inline]
+    pub fn has_hash_collisions(&self) -> bool {
+        self.hash_collisions > 0
+    }
+
+    #[inline]
+    fn insert_hash_slot(&mut self, h: u64, slot: usize) {
+        match self.hash_to_slot.get_mut(&h) {
+            None => {
+                self.hash_to_slot.insert(h, HashSlot::One(slot));
+            }
+            Some(entry) => match entry {
+                HashSlot::One(existing) => {
+                    let prev = *existing;
+                    *entry = HashSlot::Many(vec![prev, slot]);
+                    self.hash_collisions += 1;
+                }
+                HashSlot::Many(vec) => {
+                    vec.push(slot);
+                }
+            },
+        }
+    }
+
+    #[inline]
+    fn remove_hash_slot(&mut self, h: u64, slot: usize) {
+        let mut remove_key = false;
+        if let Some(entry) = self.hash_to_slot.get_mut(&h) {
+            match entry {
+                HashSlot::One(existing) => {
+                    if *existing == slot {
+                        remove_key = true;
+                    }
+                }
+                HashSlot::Many(vec) => {
+                    if let Some(pos) = vec.iter().position(|&s| s == slot) {
+                        vec.swap_remove(pos);
+                    }
+                    if vec.is_empty() {
+                        self.hash_collisions = self.hash_collisions.saturating_sub(1);
+                        remove_key = true;
+                    } else if vec.len() == 1 {
+                        let remaining = vec[0];
+                        *entry = HashSlot::One(remaining);
+                        self.hash_collisions = self.hash_collisions.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        if remove_key {
+            self.hash_to_slot.remove(&h);
+        }
     }
 
     #[inline]
@@ -221,13 +289,18 @@ impl VectorFieldIndex {
         let mut prepared = raw.to_vec();
         if self.spec.similarity == VectorSimilarity::Cosine {
             let norm = normalize_in_place_f32(&mut prepared);
-            if norm == 0.0 {
+            if norm == 0.0 || !norm.is_finite() {
                 return Err(EngineError::MapperParsing(
-                    "cosine dense_vector cannot be a zero vector".to_string(),
+                    "cosine dense_vector cannot be a zero or non-normalizable vector".to_string(),
                 ));
             }
         }
         Ok(prepared)
+    }
+
+    pub fn validate_vector(&self, raw: &[f32]) -> EngineResult<()> {
+        let _ = self.prepare_vector(raw)?;
+        Ok(())
     }
 
     #[inline]
@@ -246,18 +319,25 @@ impl VectorFieldIndex {
     /// Upserts a document's vector. Supersedes any previous vector for the same `_id`.
     pub fn upsert(&mut self, doc_id: &str, raw_vec: &[f32]) -> EngineResult<()> {
         let prepared = self.prepare_vector(raw_vec)?;
+        self.upsert_prepared(doc_id, &prepared);
+        self.maybe_compact();
+        Ok(())
+    }
 
+    fn upsert_prepared(&mut self, doc_id: &str, prepared: &[f32]) {
         let new_slot = self.slot_doc_ids.len();
+        let h = hash64(doc_id.as_bytes());
         if let Some(old_slot) = self.id_to_slot.insert(doc_id.to_string(), new_slot) {
+            self.remove_hash_slot(h, old_slot);
             if !self.deleted[old_slot] {
                 self.deleted[old_slot] = true;
                 self.live_count = self.live_count.saturating_sub(1);
             }
         }
-        self.hash_to_slot.insert(hash64(doc_id.as_bytes()), new_slot);
+        self.insert_hash_slot(h, new_slot);
 
         let new_slot_u32 = new_slot as u32;
-        self.vectors.extend_from_slice(&prepared);
+        self.vectors.extend_from_slice(prepared);
         self.slot_doc_ids.push(doc_id.to_string());
         self.deleted.push(false);
         self.live_count += 1;
@@ -268,14 +348,14 @@ impl VectorFieldIndex {
         let Some(mut curr_ep) = self.entry_point else {
             self.entry_point = Some(new_slot_u32);
             self.max_level = level;
-            return Ok(());
+            return;
         };
 
-        let mut curr_dist = self.distance(&prepared, curr_ep as usize);
+        let mut curr_dist = self.distance(prepared, curr_ep as usize);
 
         // Phase 1: greedy descent from top layer down to `level + 1`.
         for lc in (level + 1..=self.max_level).rev() {
-            let (next_ep, next_dist) = self.greedy_search_layer(&prepared, curr_ep, curr_dist, lc);
+            let (next_ep, next_dist) = self.greedy_search_layer(prepared, curr_ep, curr_dist, lc);
             curr_ep = next_ep;
             curr_dist = next_dist;
         }
@@ -289,7 +369,7 @@ impl VectorFieldIndex {
                 self.spec.m
             };
             let candidates =
-                self.search_layer(&prepared, curr_ep, self.spec.ef_construction, lc, None);
+                self.search_layer(prepared, curr_ep, self.spec.ef_construction, lc, None);
             if let Some(best) = candidates.first() {
                 curr_ep = best.slot;
             }
@@ -302,15 +382,20 @@ impl VectorFieldIndex {
                 if lc >= self.neighbors[nb_idx].len() {
                     continue;
                 }
-                self.neighbors[nb_idx][lc].push(new_slot_u32);
+                if !self.neighbors[nb_idx][lc].contains(&new_slot_u32) {
+                    self.neighbors[nb_idx][lc].push(new_slot_u32);
+                }
                 if self.neighbors[nb_idx][lc].len() > m_max {
-                    // Prune neighbor's adjacency list to closest `m_max` nodes.
+                    // Prune neighbor's adjacency list to closest live `m_max` nodes (dropping tombstones).
                     let nb_vec = self.vec_slice(nb_idx).to_vec();
                     let mut scored: Vec<(f32, u32)> = self.neighbors[nb_idx][lc]
                         .iter()
-                        .map(|&n| (self.distance(&nb_vec, n as usize), n))
+                        .copied()
+                        .filter(|&n| !self.deleted[n as usize])
+                        .map(|n| (self.distance(&nb_vec, n as usize), n))
                         .collect();
-                    scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    scored.dedup_by_key(|x| x.1);
                     scored.truncate(m_max);
                     self.neighbors[nb_idx][lc] = scored.into_iter().map(|(_, n)| n).collect();
                 }
@@ -321,18 +406,49 @@ impl VectorFieldIndex {
             self.max_level = level;
             self.entry_point = Some(new_slot_u32);
         }
-
-        Ok(())
     }
 
     /// Marks a document's vector as deleted (tombstoned).
     pub fn delete(&mut self, doc_id: &str) {
         if let Some(slot) = self.id_to_slot.remove(doc_id) {
-            self.hash_to_slot.remove(&hash64(doc_id.as_bytes()));
+            self.remove_hash_slot(hash64(doc_id.as_bytes()), slot);
             if !self.deleted[slot] {
                 self.deleted[slot] = true;
                 self.live_count = self.live_count.saturating_sub(1);
             }
+            self.maybe_compact();
+        }
+    }
+
+    /// Rebuilds the contiguous vector storage and HNSW graph from live entries only,
+    /// reclaiming all tombstoned slots and restoring clean graph connectivity.
+    pub fn compact(&mut self) {
+        let dead_slots = self.slot_doc_ids.len().saturating_sub(self.live_count);
+        if dead_slots == 0 {
+            return;
+        }
+        let mut live_entries: Vec<(String, Vec<f32>)> = Vec::with_capacity(self.live_count);
+        for (slot, doc_id) in self.slot_doc_ids.iter().enumerate() {
+            if !self.deleted[slot] {
+                live_entries.push((doc_id.clone(), self.vec_slice(slot).to_vec()));
+            }
+        }
+        let mut rebuilt = Self::new(self.spec);
+        rebuilt.vectors.reserve(live_entries.len() * self.spec.dims);
+        rebuilt.slot_doc_ids.reserve(live_entries.len());
+        rebuilt.deleted.reserve(live_entries.len());
+        rebuilt.neighbors.reserve(live_entries.len());
+        for (doc_id, vec_data) in live_entries {
+            rebuilt.upsert_prepared(&doc_id, &vec_data);
+        }
+        *self = rebuilt;
+    }
+
+    #[inline]
+    fn maybe_compact(&mut self) {
+        let total = self.slot_doc_ids.len();
+        if total > 4096 && total >= self.live_count.saturating_mul(2).saturating_add(1024) {
+            self.compact();
         }
     }
 
@@ -351,15 +467,14 @@ impl VectorFieldIndex {
         }
         let query = self.prepare_vector(raw_query)?;
 
-        // Map allowed doc hashes -> active vector slots in O(|allowed|).
+        // Map allowed doc hashes -> active vector slots in O(|allowed|), deduplicating hashes.
         if allowed_hashes.len() <= EXACT_SCAN_THRESHOLD {
             let mut heap: BinaryHeap<MaxCandidate> = BinaryHeap::with_capacity(k + 1);
-            for &h in allowed_hashes {
-                let Some(&slot) = self.hash_to_slot.get(&h) else {
-                    continue;
-                };
-                if self.deleted[slot] {
-                    continue;
+            let mut seen_slots: FxHashSet<usize> = FxHashSet::default();
+            seen_slots.reserve(allowed_hashes.len());
+            let mut push_slot = |slot: usize| {
+                if self.deleted[slot] || !seen_slots.insert(slot) {
+                    return;
                 }
                 let dist = self.distance(&query, slot);
                 if heap.len() < k {
@@ -375,6 +490,17 @@ impl VectorFieldIndex {
                             slot: slot as u32,
                         });
                     }
+                }
+            };
+            for &h in allowed_hashes {
+                match self.hash_to_slot.get(&h) {
+                    Some(HashSlot::One(slot)) => push_slot(*slot),
+                    Some(HashSlot::Many(slots)) => {
+                        for &slot in slots {
+                            push_slot(slot);
+                        }
+                    }
+                    None => {}
                 }
             }
             let mut sorted = heap.into_vec();
@@ -394,18 +520,30 @@ impl VectorFieldIndex {
         let mut allowed_mask = vec![false; self.slot_doc_ids.len()];
         let mut matched_slots = Vec::with_capacity(allowed_hashes.len().min(self.live_count));
         for &h in allowed_hashes {
-            if let Some(&slot) = self.hash_to_slot.get(&h) {
-                if !self.deleted[slot] && !allowed_mask[slot] {
-                    allowed_mask[slot] = true;
-                    matched_slots.push(slot);
+            match self.hash_to_slot.get(&h) {
+                Some(HashSlot::One(slot)) => {
+                    let slot = *slot;
+                    if !self.deleted[slot] && !allowed_mask[slot] {
+                        allowed_mask[slot] = true;
+                        matched_slots.push(slot);
+                    }
                 }
+                Some(HashSlot::Many(slots)) => {
+                    for &slot in slots {
+                        if !self.deleted[slot] && !allowed_mask[slot] {
+                            allowed_mask[slot] = true;
+                            matched_slots.push(slot);
+                        }
+                    }
+                }
+                None => {}
             }
         }
         if matched_slots.is_empty() {
             return Ok(Vec::new());
         }
 
-        if self.slot_doc_ids.len() <= EXACT_SCAN_THRESHOLD
+        if self.live_count <= EXACT_SCAN_THRESHOLD
             || matched_slots.len() <= EXACT_SCAN_THRESHOLD
         {
             return Ok(self.exact_scan_slots(&query, k, &matched_slots));
@@ -575,7 +713,7 @@ impl VectorFieldIndex {
         }
 
         // Exact SIMD linear scan for small/medium indices (100% recall, zero graph overhead)
-        if self.slot_doc_ids.len() <= EXACT_SCAN_THRESHOLD {
+        if self.live_count <= EXACT_SCAN_THRESHOLD {
             return Ok(self.exact_scan_all(&query, k, allowed_ids));
         }
 
@@ -840,22 +978,65 @@ impl VectorStore {
         self.fields.contains_key(field)
     }
 
-    pub fn upsert_vectors(&self, doc_id: &str, vectors: &[(String, Vec<f32>)]) -> EngineResult<()> {
+    pub fn has_hash_collisions(&self, field: &str) -> bool {
+        self.fields
+            .get(field)
+            .and_then(|lock| lock.read().ok())
+            .is_some_and(|g| g.has_hash_collisions())
+    }
+
+    /// Validates all supplied vectors before any field is mutated.
+    pub fn validate_vectors(&self, vectors: &[(String, Vec<f32>)]) -> EngineResult<()> {
         for (field_name, vec_data) in vectors {
             if let Some(lock) = self.fields.get(field_name) {
-                let mut guard = lock
-                    .write()
+                let guard = lock
+                    .read()
                     .map_err(|_| EngineError::Internal("vector index lock poisoned".to_string()))?;
-                guard.upsert(doc_id, vec_data)?;
+                guard.validate_vector(vec_data)?;
             }
         }
         Ok(())
+    }
+
+    /// Atomically validates all vectors, upserts present vector fields, and deletes `doc_id` from
+    /// any mapped vector fields omitted or nulled in the updated document.
+    pub fn sync_doc_vectors(&self, doc_id: &str, vectors: &[(String, Vec<f32>)]) -> EngineResult<()> {
+        if self.fields.is_empty() {
+            return Ok(());
+        }
+        // Validate every vector before mutating any field so failed writes leave no partial state.
+        self.validate_vectors(vectors)?;
+
+        for (field_name, lock) in &self.fields {
+            let mut guard = lock
+                .write()
+                .map_err(|_| EngineError::Internal("vector index lock poisoned".to_string()))?;
+            if let Some((_, vec_data)) = vectors.iter().find(|(n, _)| n == field_name) {
+                guard.upsert(doc_id, vec_data)?;
+            } else {
+                guard.delete(doc_id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn upsert_vectors(&self, doc_id: &str, vectors: &[(String, Vec<f32>)]) -> EngineResult<()> {
+        self.sync_doc_vectors(doc_id, vectors)
     }
 
     pub fn delete_doc(&self, doc_id: &str) {
         for lock in self.fields.values() {
             if let Ok(mut guard) = lock.write() {
                 guard.delete(doc_id);
+            }
+        }
+    }
+
+    /// Compacts all `dense_vector` HNSW indexes, reclaiming tombstoned slots and rebuilding links.
+    pub fn compact(&self) {
+        for lock in self.fields.values() {
+            if let Ok(mut guard) = lock.write() {
+                guard.compact();
             }
         }
     }

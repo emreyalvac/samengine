@@ -213,7 +213,59 @@ pub fn get_mapping(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 
 pub fn put_mapping(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
-    let _ = req.engine.resolve_indices(index)?;
+    let matched = req.engine.resolve_indices(index)?;
+    let spec: crate::models::MappingsSpec = if req.body.is_empty()
+        || simd::is_all_ascii_whitespace(req.body)
+    {
+        crate::models::MappingsSpec::default()
+    } else {
+        simd::parse_json(req.body)?
+    };
+    let parsed_new = crate::mapping::IndexMapping::from_spec(Some(&spec))?;
+    for idx in &matched {
+        if let Some(rt) = req.engine.apply_mapping_to_pending(idx, &spec)? {
+            if idx.name.starts_with('.') {
+                continue;
+            }
+            if let Some(ref new_mapping) = parsed_new {
+                for (fname, ftype) in &new_mapping.fields {
+                    match rt.mapping.field_type(fname) {
+                        Some(existing) if existing == *ftype => {}
+                        Some(existing) => {
+                            return Err(EngineError::IllegalArgument(format!(
+                                "mapper [{fname}] of different type, current_type [{}], merged_type [{}]",
+                                existing.as_str(),
+                                ftype.as_str()
+                            )));
+                        }
+                        None => {
+                            return Err(EngineError::IllegalArgument(format!(
+                                "cannot add new mapped field [{fname}] to index [{}]: Tantivy schemas are immutable after index creation",
+                                idx.name
+                            )));
+                        }
+                    }
+                }
+                for (vname, vspec) in &new_mapping.vector_fields {
+                    match rt.mapping.vector_fields.get(vname) {
+                        Some(existing) if existing == vspec => {}
+                        Some(_) => {
+                            return Err(EngineError::IllegalArgument(format!(
+                                "mapper [{vname}] of different dense_vector parameters in index [{}]",
+                                idx.name
+                            )));
+                        }
+                        None => {
+                            return Err(EngineError::IllegalArgument(format!(
+                                "cannot add new dense_vector field [{vname}] to index [{}]: Tantivy schemas are immutable after index creation",
+                                idx.name
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
@@ -401,9 +453,15 @@ pub fn update_aliases(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
             let index = rem.get("index").and_then(|x| x.as_str()).unwrap_or("*");
             req.engine.remove_alias(index, alias)?;
         } else if let Some(rem_idx) = obj.get("remove_index").and_then(|x| x.as_object()) {
-            if let Some(index) = rem_idx.get("index").and_then(|x| x.as_str()) {
-                let _ = req.engine.delete_index(index);
-            }
+            let index = rem_idx
+                .get("index")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| {
+                    EngineError::QueryParsing(
+                        "alias [remove_index] requires [index]".to_string(),
+                    )
+                })?;
+            req.engine.delete_index(index)?;
         }
     }
 
@@ -579,7 +637,7 @@ pub fn mget_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let body_val = parse_json_or_empty(req.body)?;
     let default_idx = req.param("index").map(|s| s.to_string());
 
-    let mut requests: Vec<(String, String)> = Vec::new();
+    let mut requests: Vec<(String, String, crate::dsl::SourceFilter)> = Vec::new();
     if let Some(docs) = body_val.get("docs").and_then(|v| v.as_array()) {
         for item in docs {
             let idx = item
@@ -590,35 +648,46 @@ pub fn mget_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
                 .ok_or_else(|| {
                     EngineError::IllegalArgument("mget item missing [_index]".to_string())
                 })?;
-            let id = item
-                .get("_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| EngineError::IllegalArgument("mget item missing [_id]".to_string()))?
-                .to_string();
-            requests.push((idx, id));
+            let id = match item.get("_id") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => {
+                    return Err(EngineError::IllegalArgument(
+                        "mget item missing [_id]".to_string(),
+                    ));
+                }
+            };
+            let sf = crate::dsl::SourceFilter::parse(item.get("_source"))?;
+            requests.push((idx, id, sf));
         }
     } else if let Some(ids) = body_val.get("ids").and_then(|v| v.as_array()) {
         let idx = default_idx.ok_or_else(|| {
             EngineError::IllegalArgument("mget with [ids] requires target index in URL".to_string())
         })?;
         for id_v in ids {
-            if let Some(id) = id_v.as_str() {
-                requests.push((idx.clone(), id.to_string()));
+            match id_v {
+                Value::String(id) => requests.push((idx.clone(), id.clone(), crate::dsl::SourceFilter::All)),
+                Value::Number(n) => requests.push((idx.clone(), n.to_string(), crate::dsl::SourceFilter::All)),
+                _ => {}
             }
         }
     }
 
     let mut out_docs = Vec::with_capacity(requests.len());
-    for (idx_name, id) in requests {
-        match req.engine.get_index(&idx_name) {
-            Ok(managed) => {
-                let concrete = managed.name.clone();
-                let found = match managed.runtime_if_ready()? {
-                    Some(rt) => rt.get_doc_with_meta(&id)?,
-                    None => None,
-                };
-                match found {
-                    Some((src_opt, meta)) => {
+    for (idx_name, id, source_filter) in requests {
+        match req.engine.get_indices_for_lookup(&idx_name) {
+            Ok(candidates) => {
+                let mut found_hit = None;
+                for managed in &candidates {
+                    if let Some(rt) = managed.runtime_if_ready()? {
+                        if let Some((src_opt, meta)) = rt.get_doc_with_meta(&id)? {
+                            found_hit = Some((managed.name.clone(), src_opt, meta));
+                            break;
+                        }
+                    }
+                }
+                match found_hit {
+                    Some((concrete, src_opt, meta)) => {
                         let mut doc_obj = json!({
                             "_index": concrete,
                             "_type": "_doc",
@@ -628,7 +697,7 @@ pub fn mget_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
                             "_primary_term": meta.primary_term,
                             "found": true,
                         });
-                        if let Some(src) = src_opt {
+                        if let Some(src) = src_opt.and_then(|s| source_filter.apply(s)) {
                             if let Some(m) = doc_obj.as_object_mut() {
                                 m.insert("_source".to_string(), src);
                             }
@@ -636,7 +705,7 @@ pub fn mget_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
                         out_docs.push(doc_obj);
                     }
                     None => out_docs.push(json!({
-                        "_index": concrete,
+                        "_index": candidates[0].name,
                         "_type": "_doc",
                         "_id": id,
                         "found": false
@@ -715,6 +784,13 @@ pub fn msearch_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
             }
         };
         responses.push(item_resp);
+    }
+
+    if i < lines.len() && !simd::is_all_ascii_whitespace(lines[i]) {
+        return Err(EngineError::IllegalArgument(format!(
+            "unpaired NDJSON header line at line {} in _msearch request",
+            i + 1
+        )));
     }
 
     Ok(req.json_ok(&json!({
@@ -812,21 +888,42 @@ pub fn count_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 pub fn delete_by_query(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let start = Instant::now();
     let index = req.param("index").unwrap_or_default();
+    let commit = match req.query_param("refresh").as_deref() {
+        None | Some("true") | Some("wait_for") | Some("") => true,
+        Some("false") => false,
+        Some(other) => {
+            return Err(EngineError::IllegalArgument(format!(
+                "invalid refresh parameter [{other}]; expected true, false, or wait_for"
+            )));
+        }
+    };
     let body_val = parse_json_or_empty(req.body)?;
-    let mut parsed = parse_search_request(Some(&body_val))?;
-    parsed.size = 10_000;
+    let parsed = parse_search_request(Some(&body_val))?;
     let matched = req.engine.resolve_indices(index)?;
 
+    let mut total_matched: u64 = 0;
     let mut deleted_total: u64 = 0;
+    let mut failures: Vec<Value> = Vec::new();
+    let mut batches: u64 = 0;
+
     for idx in matched {
         if let Some(rt) = idx.runtime_if_ready()? {
-            let sr = crate::dsl::execute_search(&rt, &parsed)?;
-            let ids: Vec<String> = sr.hits.hits.into_iter().map(|h| h._id).collect();
-            if !ids.is_empty() {
-                rt.execute_bulk_batch(|ctx| {
-                    for id in &ids {
-                        if ctx.delete(id).is_ok() {
-                            deleted_total += 1;
+            let docs = crate::dsl::scan_all_matching_docs(&rt, &parsed.query, false, None)?;
+            if !docs.is_empty() {
+                batches += 1;
+                total_matched += docs.len() as u64;
+                let idx_name = rt.name.clone();
+                rt.execute_bulk_batch_with_commit(commit, |ctx| {
+                    for (id, _) in &docs {
+                        match ctx.delete(id) {
+                            Ok((true, _)) => deleted_total += 1,
+                            Ok((false, _)) => {}
+                            Err(e) => failures.push(json!({
+                                "index": idx_name,
+                                "id": id,
+                                "cause": e.to_error_response().error,
+                                "status": e.status_code().as_u16()
+                            })),
                         }
                     }
                 })?;
@@ -837,17 +934,26 @@ pub fn delete_by_query(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     Ok(req.json_ok(&json!({
         "took": start.elapsed().as_millis() as u64,
         "timed_out": false,
-        "total": deleted_total,
+        "total": total_matched,
         "deleted": deleted_total,
-        "batches": 1,
+        "batches": batches,
         "version_conflicts": 0,
         "noops": 0,
-        "failures": []
+        "failures": failures
     })))
 }
 
 pub fn reindex_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let start = Instant::now();
+    let commit = match req.query_param("refresh").as_deref() {
+        None | Some("true") | Some("wait_for") | Some("") => true,
+        Some("false") => false,
+        Some(other) => {
+            return Err(EngineError::IllegalArgument(format!(
+                "invalid refresh parameter [{other}]; expected true, false, or wait_for"
+            )));
+        }
+    };
     let v = parse_json_or_empty(req.body)?;
     let src_index = v
         .pointer("/source/index")
@@ -857,19 +963,99 @@ pub fn reindex_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
         .pointer("/dest/index")
         .and_then(|x| x.as_str())
         .ok_or_else(|| EngineError::QueryParsing("[_reindex] requires dest.index".to_string()))?;
+    let src_query = match v.pointer("/source/query") {
+        Some(q) => crate::dsl::query::parse_query(q)?,
+        None => crate::dsl::query::QueryNode::MatchAll { boost: None },
+    };
+    let src_filter = crate::dsl::SourceFilter::parse(v.pointer("/source/_source"))?;
+    let max_docs = v
+        .get("max_docs")
+        .and_then(|x| x.as_u64())
+        .map(|n| n as usize);
+    let op_type_create = match v.pointer("/dest/op_type").and_then(|x| x.as_str()) {
+        None | Some("index") => false,
+        Some("create") => true,
+        Some(other) => {
+            return Err(EngineError::IllegalArgument(format!(
+                "invalid dest.op_type [{other}]; expected \"index\" or \"create\""
+            )));
+        }
+    };
 
-    let sr = execute_pattern_search(req.engine, src_index, None)?;
-    let hits = sr.hits.hits;
+    let src_indices = req.engine.resolve_indices(src_index)?;
+    let mut all_docs: Vec<(String, Value)> = Vec::new();
+    let mut remaining = max_docs;
+
+    for idx in &src_indices {
+        if remaining == Some(0) {
+            break;
+        }
+        if let Some(rt) = idx.runtime_if_ready()? {
+            let scanned = crate::dsl::scan_all_matching_docs(&rt, &src_query, true, remaining)?;
+            for (id, src_opt) in scanned {
+                if let Some(src) = src_opt.and_then(|s| src_filter.apply(s)) {
+                    all_docs.push((id, src));
+                    if let Some(ref mut rem) = remaining {
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut created: u64 = 0;
+    let mut updated: u64 = 0;
+    let mut version_conflicts: u64 = 0;
+    let mut failures: Vec<Value> = Vec::new();
 
-    if !hits.is_empty() {
-        let first_doc = hits[0]._source.clone().unwrap_or_else(|| json!({}));
-        let dst_rt = req.engine.get_or_init_runtime(dst_index, &first_doc)?;
-        dst_rt.execute_bulk_batch(|ctx| {
-            for h in &hits {
-                if let Some(src) = &h._source {
-                    if ctx.upsert(&h._id, src).is_ok() {
-                        created += 1;
+    if !all_docs.is_empty() {
+        let first_doc = &all_docs[0].1;
+        let dst_rt = req.engine.get_or_init_runtime(dst_index, first_doc)?;
+        let dst_name = dst_rt.name.clone();
+        dst_rt.execute_bulk_batch_with_commit(commit, |ctx| {
+            ctx.reserve_capacity(all_docs.len());
+            for (id, src) in &all_docs {
+                if op_type_create {
+                    let raw = serde_json::to_string(src).unwrap_or_default();
+                    match crate::mapping::json_to_tantivy_doc(
+                        id,
+                        src,
+                        &raw,
+                        &dst_rt.mapping,
+                        &dst_rt.handles,
+                    )
+                    .and_then(|(doc, _, vecs)| ctx.create_prebuilt(id, doc, &vecs, Some(&raw)))
+                    {
+                        Ok(_) => created += 1,
+                        Err(EngineError::VersionConflict(msg)) => {
+                            version_conflicts += 1;
+                            failures.push(json!({
+                                "index": dst_name,
+                                "id": id,
+                                "cause": { "type": "version_conflict_engine_exception", "reason": msg },
+                                "status": 409
+                            }));
+                        }
+                        Err(e) => failures.push(json!({
+                            "index": dst_name,
+                            "id": id,
+                            "cause": e.to_error_response().error,
+                            "status": e.status_code().as_u16()
+                        })),
+                    }
+                } else {
+                    match ctx.upsert(id, src) {
+                        Ok((true, _)) => updated += 1,
+                        Ok((false, _)) => created += 1,
+                        Err(e) => failures.push(json!({
+                            "index": dst_name,
+                            "id": id,
+                            "cause": e.to_error_response().error,
+                            "status": e.status_code().as_u16()
+                        })),
                     }
                 }
             }
@@ -879,14 +1065,14 @@ pub fn reindex_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     Ok(req.json_ok(&json!({
         "took": start.elapsed().as_millis() as u64,
         "timed_out": false,
-        "total": created,
-        "updated": 0,
+        "total": created + updated,
+        "updated": updated,
         "created": created,
         "deleted": 0,
-        "batches": 1,
-        "version_conflicts": 0,
+        "batches": if all_docs.is_empty() { 0 } else { 1 },
+        "version_conflicts": version_conflicts,
         "noops": 0,
-        "failures": []
+        "failures": failures
     })))
 }
 

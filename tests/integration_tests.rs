@@ -1850,3 +1850,1179 @@ fn test_searchable_write_buffer_realtime_consistency() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(sr["hits"]["total"]["value"], 0);
 }
+
+fn spawn_wire_test_server(router: Arc<ApiRouter>) -> std::net::SocketAddr {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+
+    thread::spawn(move || {
+        let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = monoio::net::TcpListener::from_std(std_listener).unwrap();
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nodelay(true);
+                        let r = Arc::clone(&router);
+                        monoio::spawn(async move {
+                            sam_engine::api::server::handle_connection(stream, r).await;
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    });
+
+    addr
+}
+
+fn read_http_response(stream: &mut std::net::TcpStream) -> (u16, String, Vec<u8>) {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0, "unexpected EOF reading HTTP response headers");
+        raw.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let hdr_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let status: u16 = hdr_str
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cl: usize = hdr_str
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    while raw.len() < header_end + cl {
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0, "unexpected EOF reading HTTP response body");
+        raw.extend_from_slice(&tmp[..n]);
+    }
+    (status, hdr_str, raw[header_end..header_end + cl].to_vec())
+}
+
+#[test]
+fn test_tcp_wire_http1_keepalive_chunked_compression_and_hardening() {
+    use flate2::read::GzDecoder;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let app = test_app();
+    setup_products_index(&app);
+    let addr = spawn_wire_test_server(Arc::clone(&app));
+
+    // 1. Keep-Alive + HTTP/1.1 pipelining over single TCP socket
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(
+        b"GET /?pretty=false HTTP/1.1\r\nHost: localhost\r\n\r\nGET /products/_doc/1?pretty=false HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    // Read both pipelined responses
+    while buf.windows(14).filter(|w| *w == b"HTTP/1.1 200 O").count() < 2 {
+        let n = s.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.contains("sam-cluster"));
+    assert!(text.contains("Rust Search Engine"));
+
+    // 2. Transfer-Encoding: chunked request
+    let mut s2 = TcpStream::connect(addr).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req_chunked = concat!(
+        "POST /products/_search?pretty=false HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Connection: close\r\n\r\n",
+        "a\r\n{\"size\":1,\r\n",
+        "1b\r\n\"query\":{\"match_all\":{}}}\r\n\r\n",
+        "0\r\n\r\n"
+    );
+    s2.write_all(req_chunked.as_bytes()).unwrap();
+    let (status, _, body) = read_http_response(&mut s2);
+    assert_eq!(status, 200);
+    let val: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(val["hits"]["total"]["value"], 5);
+    assert_eq!(val["hits"]["hits"].as_array().unwrap().len(), 1);
+
+    // 3. RFC 9112 smuggling & malformed framing rejections (all must return 400)
+    for bad_req in [
+        "POST /products/_search HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n",
+        "POST /products/_search HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+        "POST /products/_search HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n",
+        "POST /products/_search HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    ] {
+        let mut sc = TcpStream::connect(addr).unwrap();
+        sc.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sc.write_all(bad_req.as_bytes()).unwrap();
+        let (st, _, _) = read_http_response(&mut sc);
+        assert_eq!(st, 400, "expected 400 for malformed request: {bad_req}");
+    }
+
+    // 4. Oversized chunk-size line (> 8 KiB without CRLF) rejected with 400 (DoS guard)
+    let mut s_dos = TcpStream::connect(addr).unwrap();
+    s_dos.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut dos_req =
+        b"POST /products/_search HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            .to_vec();
+    dos_req.extend(std::iter::repeat_n(b'a', 10_000));
+    s_dos.write_all(&dos_req).unwrap();
+    let (st, _, _) = read_http_response(&mut s_dos);
+    assert_eq!(st, 400);
+
+    // 5. Wire-level gzip request + Accept-Encoding q-weight preferring gzip over zstd
+    let query_bytes = br#"{"query":{"match_all":{}},"size":5}"#;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(query_bytes).unwrap();
+    let gz_req = enc.finish().unwrap();
+
+    let mut s_gz = TcpStream::connect(addr).unwrap();
+    s_gz.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let hdr = format!(
+        "POST /products/_search?pretty=false HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nAccept-Encoding: gzip;q=1.0, zstd;q=0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        gz_req.len()
+    );
+    s_gz.write_all(hdr.as_bytes()).unwrap();
+    s_gz.write_all(&gz_req).unwrap();
+    let (st, resp_hdrs, resp_body) = read_http_response(&mut s_gz);
+    assert_eq!(st, 200);
+    assert!(resp_hdrs.to_ascii_lowercase().contains("content-encoding: gzip"));
+    let mut dec = GzDecoder::new(resp_body.as_slice());
+    let mut plain = String::new();
+    dec.read_to_string(&mut plain).unwrap();
+    let parsed: Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(parsed["hits"]["total"]["value"], 5);
+
+    // 6. HEAD returns content-length header but 0 body bytes on wire
+    let mut s_head = TcpStream::connect(addr).unwrap();
+    s_head.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s_head
+        .write_all(b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw_head = Vec::new();
+    s_head.read_to_end(&mut raw_head).unwrap();
+    let head_end = raw_head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(raw_head.len(), head_end, "HEAD response must not send a body");
+
+    // 7. Expect: 100-continue checks auth BEFORE sending 100 Continue
+    let auth_engine = Engine::new_in_memory(EngineConfig {
+        auto_refresh_interval: None,
+        ..EngineConfig::default()
+    });
+    let auth_router = ApiRouter::with_auth(
+        auth_engine,
+        sam_engine::api::auth::AuthConfig::with_api_keys(&["secret-123"]),
+    );
+    let auth_addr = spawn_wire_test_server(auth_router);
+    let mut s_auth = TcpStream::connect(auth_addr).unwrap();
+    s_auth.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s_auth
+        .write_all(
+            b"PUT /demo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+        )
+        .unwrap();
+    let (st, hdrs, _) = read_http_response(&mut s_auth);
+    assert_eq!(st, 401);
+    assert!(!hdrs.contains("100 Continue"));
+
+    // 8. Unauthenticated unsupported Content-Encoding still returns 401 (not 415)
+    let mut s_auth_enc = TcpStream::connect(auth_addr).unwrap();
+    s_auth_enc.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s_auth_enc
+        .write_all(
+            b"POST /products/_search HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: br\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .unwrap();
+    let (st, _, _) = read_http_response(&mut s_auth_enc);
+    assert_eq!(st, 401);
+
+    // 9. Accept-Encoding: identity;q=1.0, gzip;q=0.1 prefers identity over gzip
+    let mut s_id = TcpStream::connect(addr).unwrap();
+    s_id.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s_id.write_all(
+        b"POST /products/_search?pretty=false HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: identity;q=1.0, gzip;q=0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .unwrap();
+    let (st, id_hdrs, _) = read_http_response(&mut s_id);
+    assert_eq!(st, 200);
+    assert!(!id_hdrs.to_ascii_lowercase().contains("content-encoding:"));
+}
+
+#[test]
+fn test_regression_reindex_and_delete_by_query_beyond_default_limits() {
+    let app = test_app();
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "n": { "type": "long" },
+                "grp": { "type": "keyword" }
+            }
+        }
+    });
+    assert_eq!(send_json(&app, Method::PUT, "/src_idx", Some(mapping.clone())).0, StatusCode::OK);
+    assert_eq!(send_json(&app, Method::PUT, "/dst_idx", Some(mapping)).0, StatusCode::OK);
+
+    let mut ndjson = String::new();
+    for i in 0..25 {
+        let grp = if i % 2 == 0 { "even" } else { "odd" };
+        ndjson.push_str(&format!(
+            "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"grp\":\"{grp}\"}}\n"
+        ));
+    }
+    let (s, _) = send_ndjson(&app, "/src_idx/_bulk", &ndjson);
+    assert_eq!(s, StatusCode::OK);
+
+    // Reindex all 25 docs (previously truncated at default size=10!)
+    let (s, r) = send_json(
+        &app,
+        Method::POST,
+        "/_reindex",
+        Some(json!({ "source": { "index": "src_idx" }, "dest": { "index": "dst_idx" } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["total"], 25);
+    assert_eq!(r["created"], 25);
+    assert_eq!(r["updated"], 0);
+
+    // Re-reindex with op_type=create reports conflicts cleanly
+    let (s, r2) = send_json(
+        &app,
+        Method::POST,
+        "/_reindex",
+        Some(json!({
+            "source": { "index": "src_idx", "query": { "term": { "grp": "even" } } },
+            "dest": { "index": "dst_idx", "op_type": "create" }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r2["version_conflicts"], 13);
+    assert_eq!(r2["failures"].as_array().unwrap().len(), 13);
+
+    // delete_by_query removes all matching docs without parsing _source
+    let (s, dbq) = send_json(
+        &app,
+        Method::POST,
+        "/dst_idx/_delete_by_query",
+        Some(json!({ "query": { "term": { "grp": "odd" } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(dbq["deleted"], 12);
+    let (_, cnt) = send_json(&app, Method::POST, "/dst_idx/_count", Some(json!({})));
+    assert_eq!(cnt["count"], 13);
+}
+
+#[test]
+fn test_regression_multi_index_sort_aggs_and_errors() {
+    let app = test_app();
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "cat": { "type": "keyword" },
+                "price": { "type": "double" }
+            }
+        }
+    });
+    assert_eq!(send_json(&app, Method::PUT, "/logs-a", Some(mapping.clone())).0, StatusCode::OK);
+    assert_eq!(send_json(&app, Method::PUT, "/logs-b", Some(mapping)).0, StatusCode::OK);
+
+    // logs-a: prices 10.0, 50.0, and one missing price
+    let nd_a = concat!(
+        r#"{"index":{"_id":"a1"}}"#, "\n", r#"{"cat":"books","price":10.0}"#, "\n",
+        r#"{"index":{"_id":"a2"}}"#, "\n", r#"{"cat":"books","price":50.0}"#, "\n",
+        r#"{"index":{"_id":"a3"}}"#, "\n", r#"{"cat":"hardware"}"#, "\n"
+    );
+    assert_eq!(send_ndjson(&app, "/logs-a/_bulk", nd_a).0, StatusCode::OK);
+
+    // logs-b: prices 30.0, 90.0
+    let nd_b = concat!(
+        r#"{"index":{"_id":"b1"}}"#, "\n", r#"{"cat":"books","price":30.0}"#, "\n",
+        r#"{"index":{"_id":"b2"}}"#, "\n", r#"{"cat":"hardware","price":90.0}"#, "\n"
+    );
+    assert_eq!(send_ndjson(&app, "/logs-b/_bulk", nd_b).0, StatusCode::OK);
+
+    let (s, res) = send_json(
+        &app,
+        Method::POST,
+        "/logs-*/_search",
+        Some(json!({
+            "sort": [{ "price": "desc" }],
+            "aggs": {
+                "by_cat": {
+                    "terms": { "field": "cat" },
+                    "aggs": { "avg_p": { "avg": { "field": "price" } } }
+                },
+                "avg_price": { "avg": { "field": "price" } },
+                "sum_price": { "sum": { "field": "price" } },
+                "min_price": { "min": { "field": "price" } },
+                "max_price": { "max": { "field": "price" } }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    let ids: Vec<&str> = res["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["_id"].as_str().unwrap())
+        .collect();
+    // Interleaved descending across both indices, missing value last!
+    assert_eq!(ids, vec!["b2", "a2", "b1", "a1", "a3"]);
+    assert!(res["hits"]["hits"][4]["sort"][0].is_null());
+
+    // Exact merged aggregations across both indices: (10 + 50 + 30 + 90) / 4 = 45.0
+    assert_eq!(res["aggregations"]["sum_price"]["value"], 180.0);
+    assert_eq!(res["aggregations"]["min_price"]["value"], 10.0);
+    assert_eq!(res["aggregations"]["max_price"]["value"], 90.0);
+    assert!((res["aggregations"]["avg_price"]["value"].as_f64().unwrap() - 45.0).abs() < 1e-6);
+
+    let buckets = res["aggregations"]["by_cat"]["buckets"].as_array().unwrap();
+    assert_eq!(buckets[0]["key"], "books");
+    assert_eq!(buckets[0]["doc_count"], 3);
+    assert!((buckets[0]["avg_p"]["value"].as_f64().unwrap() - 30.0).abs() < 1e-6);
+    assert_eq!(buckets[1]["key"], "hardware");
+    assert_eq!(buckets[1]["doc_count"], 2);
+    // Hardware has 1 doc with price=90 and 1 doc with missing price -> true avg is 90.0!
+    assert!((buckets[1]["avg_p"]["value"].as_f64().unwrap() - 90.0).abs() < 1e-6);
+
+    // Invalid query across multi-index must return 400 (not 200 with 0 hits)
+    let (s, err) = send_json(
+        &app,
+        Method::POST,
+        "/logs-*/_search",
+        Some(json!({ "query": { "term": { "nonexistent_field": "x" } } })),
+    );
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["type"], "parsing_exception");
+}
+
+#[test]
+fn test_regression_sparse_sort_source_arrays_and_dsl_fixes() {
+    let app = test_app();
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "title": { "type": "text", "fields": { "keyword": { "type": "keyword" } } },
+                "price": { "type": "double" },
+                "category": { "type": "keyword" },
+                "created_at": { "type": "date" },
+                "vec": { "type": "dense_vector", "dims": 3, "similarity": "cosine" },
+                "items": {
+                    "properties": {
+                        "name": { "type": "keyword" },
+                        "secret": { "type": "keyword" }
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!(send_json(&app, Method::PUT, "/shop", Some(mapping)).0, StatusCode::OK);
+
+    let nd = concat!(
+        r#"{"index":{"_id":"1"}}"#, "\n",
+        r#"{"title":"Rust Search Engine","price":50.0,"category":"books","created_at":"2025-01-10T10:00:00Z","vec":[1.0,0.0,0.0],"items":[{"name":"a","secret":"s1"},{"name":"b","secret":"s2"}]}"#, "\n",
+        r#"{"index":{"_id":"2"}}"#, "\n",
+        r#"{"title":"Free Guide","category":"books","created_at":"2025-01-11T10:00:00Z"}"#, "\n",
+        r#"{"index":{"_id":"3"}}"#, "\n",
+        r#"{"title":"Mechanical Keyboard","price":120.0,"category":"hardware","created_at":"2025-01-12T10:00:00Z"}"#, "\n"
+    );
+    assert_eq!(send_ndjson(&app, "/shop/_bulk", nd).0, StatusCode::OK);
+
+    // Single-column sort on sparse numeric field preserves missing doc (id=2) with sort: [null]
+    for uri in ["/shop/_search", "/shop/_search?pretty=false"] {
+        let (s, res) = send_json(
+            &app,
+            Method::POST,
+            uri,
+            Some(json!({ "sort": [{ "price": { "order": "desc", "missing": "_last" } }] })),
+        );
+        assert_eq!(s, StatusCode::OK);
+        let hits = res["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0]["_id"], "3");
+        assert_eq!(hits[1]["_id"], "1");
+        assert_eq!(hits[2]["_id"], "2");
+        assert!(hits[2]["sort"][0].is_null());
+    }
+
+    // missing: "_first" puts doc 2 first
+    let (s, res_first) = send_json(
+        &app,
+        Method::POST,
+        "/shop/_search",
+        Some(json!({ "sort": [{ "price": { "order": "desc", "missing": "_first" } }] })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(res_first["hits"]["hits"][0]["_id"], "2");
+
+    // SourceFilter excludes & includes work inside arrays of objects!
+    let (s, res_sf) = send_json(
+        &app,
+        Method::POST,
+        "/shop/_search",
+        Some(json!({
+            "query": { "ids": { "values": ["1"] } },
+            "_source": { "includes": ["items.name"], "excludes": ["items.secret"] }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    let items = res_sf["hits"]["hits"][0]["_source"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["name"], "a");
+    assert!(items[0].get("secret").is_none());
+
+    // bool with minimum_should_match: 0 and no must/filter matches ALL docs!
+    let (s, res_msm0) = send_json(
+        &app,
+        Method::POST,
+        "/shop/_search",
+        Some(json!({
+            "query": {
+                "bool": {
+                    "should": [{ "term": { "category": "hardware" } }],
+                    "minimum_should_match": 0
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(res_msm0["hits"]["total"]["value"], 3);
+
+    // post_filter filters hits without filtering aggregations
+    let (s, res_pf) = send_json(
+        &app,
+        Method::POST,
+        "/shop/_search",
+        Some(json!({
+            "query": { "match_all": {} },
+            "post_filter": { "term": { "category": "hardware" } },
+            "aggs": { "by_cat": { "terms": { "field": "category" } } }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(res_pf["hits"]["total"]["value"], 1);
+    assert_eq!(res_pf["hits"]["hits"][0]["_id"], "3");
+    assert_eq!(
+        res_pf["aggregations"]["by_cat"]["buckets"].as_array().unwrap().len(),
+        2
+    );
+
+    // search_after and from+size > 10000 explicitly return 400
+    assert_eq!(
+        send_json(&app, Method::POST, "/shop/_search", Some(json!({ "search_after": [1] }))).0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send_json(&app, Method::POST, "/shop/_search", Some(json!({ "from": 9995, "size": 10 }))).0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // exists on dense_vector field works
+    let (s, res_ex) = send_json(
+        &app,
+        Method::POST,
+        "/shop/_search",
+        Some(json!({ "query": { "exists": { "field": "vec" } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(res_ex["hits"]["total"]["value"], 1);
+    assert_eq!(res_ex["hits"]["hits"][0]["_id"], "1");
+
+    // query_string supports AND / NOT / multiple field:value clauses
+    let (s, res_qs) = send_json(
+        &app,
+        Method::POST,
+        "/shop/_search",
+        Some(json!({ "query": { "query_string": { "query": "category:books AND NOT title:free" } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(res_qs["hits"]["total"]["value"], 1);
+    assert_eq!(res_qs["hits"]["hits"][0]["_id"], "1");
+
+    // match_phrase_prefix matches last-token prefix
+    let (s, res_mpp) = send_json(
+        &app,
+        Method::POST,
+        "/shop/_search",
+        Some(json!({ "query": { "match_phrase_prefix": { "title": "rust sea" } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(res_mpp["hits"]["total"]["value"], 1);
+
+    // Date math overflow does not panic and returns 400
+    let (s, _) = send_json(
+        &app,
+        Method::POST,
+        "/shop/_search",
+        Some(json!({ "query": { "range": { "created_at": { "gte": "now+9999999999999999y" } } } })),
+    );
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // docvalue_fields works on multi-fields (`title.keyword`)
+    let (s, res_dv) = send_json(
+        &app,
+        Method::POST,
+        "/shop/_search",
+        Some(json!({
+            "query": { "ids": { "values": ["1"] } },
+            "docvalue_fields": ["title.keyword"]
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        res_dv["hits"]["hits"][0]["fields"]["title.keyword"][0],
+        "Rust Search Engine"
+    );
+}
+
+#[test]
+fn test_regression_write_buffer_aggs_terms_and_vectors() {
+    let app = test_app();
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "title": { "type": "text" },
+                "tags": { "type": "keyword" },
+                "price": { "type": "double" },
+                "created_at": { "type": "date" },
+                "vec": { "type": "dense_vector", "dims": 3, "similarity": "cosine" }
+            }
+        }
+    });
+    assert_eq!(send_json(&app, Method::PUT, "/buf_idx", Some(mapping)).0, StatusCode::OK);
+
+    // Committed docs: doc 1 has price 100, doc 2 has NO price (sparse!)
+    let nd = concat!(
+        r#"{"index":{"_id":"1"}}"#, "\n",
+        r#"{"title":"Alpha Rust","tags":["a","b"],"price":100.0,"created_at":"2025-01-10T00:00:00Z","vec":[1.0,0.0,0.0]}"#, "\n",
+        r#"{"index":{"_id":"2"}}"#, "\n",
+        r#"{"title":"Beta Rust","tags":["a"],"created_at":"2025-01-10T02:00:00Z"}"#, "\n"
+    );
+    assert_eq!(send_ndjson(&app, "/buf_idx/_bulk", nd).0, StatusCode::OK);
+
+    // Uncommitted doc 3: duplicate tag ["a", "a"], price 200.0, new date bucket, huge cosine vec
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/buf_idx/_doc/3",
+        Some(json!({
+            "title": "Gamma Search",
+            "tags": ["a", "a"],
+            "price": 200.0,
+            "created_at": "2025-01-11T00:00:00Z",
+            "vec": [1e25, 0.0, 0.0]
+        })),
+    );
+    assert_eq!(s, StatusCode::CREATED);
+
+    // 1. Write buffer sparse avg must be (100 + 200) / 2 = 150.0 (NOT weighted by total committed docs!)
+    //    AND date_histogram + histogram must include uncommitted doc 3!
+    //    AND terms on duplicate tag ["a", "a"] must count doc 3 ONCE (doc_count = 3, not 4)!
+    let (s, res) = send_json(
+        &app,
+        Method::POST,
+        "/buf_idx/_search",
+        Some(json!({
+            "size": 0,
+            "aggs": {
+                "avg_p": { "avg": { "field": "price" } },
+                "by_tag": { "terms": { "field": "tags" } },
+                "by_day": { "date_histogram": { "field": "created_at", "fixed_interval": "1d" } },
+                "price_hist": { "histogram": { "field": "price", "interval": 100.0 } }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK, "buf aggs failed: {res}");
+    assert!((res["aggregations"]["avg_p"]["value"].as_f64().unwrap() - 150.0).abs() < 1e-6);
+    let tag_buckets = res["aggregations"]["by_tag"]["buckets"].as_array().unwrap();
+    assert_eq!(tag_buckets[0]["key"], "a");
+    assert_eq!(tag_buckets[0]["doc_count"], 3);
+    assert_eq!(
+        res["aggregations"]["by_day"]["buckets"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        res["aggregations"]["price_hist"]["buckets"].as_array().unwrap().len(),
+        2
+    );
+
+    // 2. QueryNode::Terms on text field works in write buffer before refresh
+    let (s, res_terms) = send_json(
+        &app,
+        Method::POST,
+        "/buf_idx/_search",
+        Some(json!({ "query": { "terms": { "title": ["gamma"] } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(res_terms["hits"]["total"]["value"], 1);
+    assert_eq!(res_terms["hits"]["hits"][0]["_id"], "3");
+
+    // 3. Huge finite cosine vector [1e25, 0, 0] normalized cleanly (score ~1.0, finite)
+    let (s, res_vec) = send_json(
+        &app,
+        Method::POST,
+        "/buf_idx/_search",
+        Some(json!({
+            "knn": { "field": "vec", "query_vector": [1.0, 0.0, 0.0], "k": 5, "num_candidates": 10 },
+            "aggs": { "avg_p": { "avg": { "field": "price" } } }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(res_vec["hits"]["total"]["value"], 2);
+    assert!((res_vec["hits"]["hits"][0]["_score"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+    // kNN aggs include uncommitted doc 3: (100 + 200) / 2 = 150.0
+    assert!((res_vec["aggregations"]["avg_p"]["value"].as_f64().unwrap() - 150.0).abs() < 1e-6);
+
+    // 4. Updating doc 1 WITHOUT `vec` removes its stale vector from kNN!
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/buf_idx/_doc/1?refresh=true",
+        Some(json!({ "title": "Alpha No Vec", "price": 100.0 })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    let (s, res_vec2) = send_json(
+        &app,
+        Method::POST,
+        "/buf_idx/_search",
+        Some(json!({
+            "knn": { "field": "vec", "query_vector": [1.0, 0.0, 0.0], "k": 5, "num_candidates": 10 }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(res_vec2["hits"]["total"]["value"], 1);
+    assert_eq!(res_vec2["hits"]["hits"][0]["_id"], "3");
+
+    // 5. Classic NRT (`searchable_write_buffer = false`) defers vector visibility until _refresh
+    let classic = ApiRouter::new(Engine::new_in_memory(EngineConfig {
+        auto_refresh_interval: None,
+        searchable_write_buffer: false,
+        ..EngineConfig::default()
+    }));
+    assert_eq!(
+        send_json(
+            &classic,
+            Method::PUT,
+            "/nrt_vec",
+            Some(json!({ "mappings": { "properties": { "v": { "type": "dense_vector", "dims": 2 } } } })),
+        )
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_json(&classic, Method::PUT, "/nrt_vec/_doc/1", Some(json!({ "v": [1.0, 0.0] }))).0,
+        StatusCode::CREATED
+    );
+    let (_, before_ref) = send_json(
+        &classic,
+        Method::POST,
+        "/nrt_vec/_search",
+        Some(json!({ "knn": { "field": "v", "query_vector": [1.0, 0.0], "k": 5 } })),
+    );
+    assert_eq!(before_ref["hits"]["total"]["value"], 0);
+    assert_eq!(send_json(&classic, Method::POST, "/nrt_vec/_refresh", None).0, StatusCode::OK);
+    let (_, after_ref) = send_json(
+        &classic,
+        Method::POST,
+        "/nrt_vec/_search",
+        Some(json!({ "knn": { "field": "v", "query_vector": [1.0, 0.0], "k": 5 } })),
+    );
+    assert_eq!(after_ref["hits"]["total"]["value"], 1);
+}
+
+#[test]
+fn test_regression_bulk_create_nosrc_alias_protection_and_registry() {
+    let app = test_app();
+
+    // 1. Bulk create enforces 409 conflict even when `_source.enabled == false`
+    assert_eq!(
+        send_json(
+            &app,
+            Method::PUT,
+            "/nosrc_bulk",
+            Some(json!({
+                "mappings": {
+                    "_source": { "enabled": false },
+                    "properties": { "v": { "type": "long" } }
+                }
+            })),
+        )
+        .0,
+        StatusCode::OK
+    );
+    let nd = concat!(
+        r#"{"create":{"_id":"dup"}}"#, "\n", r#"{"v":1}"#, "\n",
+        r#"{"create":{"_id":"dup"}}"#, "\n", r#"{"v":2}"#, "\n"
+    );
+    let (s, bres) = send_ndjson(&app, "/nosrc_bulk/_bulk", nd);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(bres["errors"], true);
+    assert_eq!(bres["items"][0]["create"]["status"], 201);
+    assert_eq!(bres["items"][1]["create"]["status"], 409);
+
+    // 2. DELETE /{alias} is rejected with 400 instead of deleting the concrete index
+    assert_eq!(send_json(&app, Method::PUT, "/real_idx", None).0, StatusCode::OK);
+    assert_eq!(
+        send_json(&app, Method::PUT, "/real_idx/_alias/my_alias", None).0,
+        StatusCode::OK
+    );
+    let (s, err) = send_json(&app, Method::DELETE, "/my_alias", None);
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["type"], "illegal_argument_exception");
+    assert_eq!(app.dispatch(Method::HEAD, "/real_idx", &[]).status, StatusCode::OK);
+
+    // 3. Invalid index names rejected (`.`, `..`, `#`, `:`)
+    for bad in ["..", "bad#name", "bad:name"] {
+        assert_eq!(
+            send_json(&app, Method::PUT, &format!("/{bad}"), None).0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    // 4. PUT /_mapping rejects incompatible new fields on frozen user index
+    let (s, err) = send_json(
+        &app,
+        Method::PUT,
+        "/nosrc_bulk/_mapping",
+        Some(json!({ "properties": { "new_field": { "type": "keyword" } } })),
+    );
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["type"], "illegal_argument_exception");
+
+    // 5. Pending index _update with doc_as_upsert=false returns 404 without freezing schema
+    assert_eq!(send_json(&app, Method::PUT, "/pending_idx", None).0, StatusCode::OK);
+    let (s, _) = send_json(
+        &app,
+        Method::POST,
+        "/pending_idx/_update/missing",
+        Some(json!({ "doc": { "foo": 123 } })),
+    );
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(app
+        .engine()
+        .get_index("pending_idx")
+        .unwrap()
+        .runtime_if_ready()
+        .unwrap()
+        .is_none());
+
+    // 6. Stored _template applies default mapping on index creation
+    assert_eq!(
+        send_json(
+            &app,
+            Method::PUT,
+            "/_template/metrics_tpl",
+            Some(json!({
+                "index_patterns": ["metrics-*"],
+                "mappings": { "properties": { "cpu": { "type": "double" } } }
+            })),
+        )
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(send_json(&app, Method::PUT, "/metrics-2025", None).0, StatusCode::OK);
+    let (s, m) = send_json(&app, Method::GET, "/metrics-2025/_mapping", None);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m["metrics-2025"]["mappings"]["properties"]["cpu"]["type"], "double");
+
+    // 7. GET _doc supports ?_source_excludes
+    assert_eq!(
+        send_json(
+            &app,
+            Method::PUT,
+            "/real_idx/_doc/1?refresh=true",
+            Some(json!({ "pub": "ok", "secret": "hidden" })),
+        )
+        .0,
+        StatusCode::CREATED
+    );
+    let (s, g) = send_json(&app, Method::GET, "/real_idx/_doc/1?_source_excludes=secret", None);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(g["_source"]["pub"], "ok");
+    assert!(g["_source"].get("secret").is_none());
+
+    // 8. QueryCache invalidates across delete + recreate (UUID-keyed)
+    let (s, r1) = send_json(&app, Method::POST, "/real_idx/_search?pretty=false", Some(json!({})));
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r1["hits"]["total"]["value"], 1);
+    assert_eq!(send_json(&app, Method::DELETE, "/real_idx", None).0, StatusCode::OK);
+    assert_eq!(
+        send_json(
+            &app,
+            Method::PUT,
+            "/real_idx",
+            Some(json!({ "mappings": { "properties": { "pub": { "type": "keyword" } } } })),
+        )
+        .0,
+        StatusCode::OK
+    );
+    let (s, r2) = send_json(&app, Method::POST, "/real_idx/_search?pretty=false", Some(json!({})));
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r2["hits"]["total"]["value"], 0);
+}
+
+#[test]
+fn test_regression_second_pass_audit_fixes() {
+    let app = test_app();
+
+    // 1. Multi-index explicit `sort: ["_score"]` preserves BM25 order + `multi_match` ignores unmapped fields
+    let map_a = json!({
+        "mappings": {
+            "properties": {
+                "title": { "type": "text" },
+                "cat": { "type": "keyword" },
+                "rank": { "type": "long" }
+            }
+        }
+    });
+    let map_b = json!({
+        "mappings": {
+            "properties": {
+                "title": { "type": "text" },
+                "body": { "type": "text" },
+                "cat": { "type": "keyword" },
+                "rank": { "type": "long" }
+            }
+        }
+    });
+    assert_eq!(send_json(&app, Method::PUT, "/mi-a", Some(map_a)).0, StatusCode::OK);
+    assert_eq!(send_json(&app, Method::PUT, "/mi-b", Some(map_b)).0, StatusCode::OK);
+    let nd_a = concat!(
+        r#"{"index":{"_id":"a1"}}"#, "\n", r#"{"title":"rust guide","cat":"c1","rank":10}"#, "\n",
+        r#"{"index":{"_id":"a2"}}"#, "\n", r#"{"title":"other","cat":"c2","rank":2}"#, "\n",
+        r#"{"index":{"_id":"a3"}}"#, "\n", r#"{"title":"other","cat":"c2","rank":2}"#, "\n",
+        r#"{"index":{"_id":"a4"}}"#, "\n", r#"{"title":"other","cat":"shared","rank":2}"#, "\n",
+        r#"{"index":{"_id":"a5"}}"#, "\n", r#"{"title":"other","cat":"shared","rank":2}"#, "\n"
+    );
+    let nd_b = concat!(
+        r#"{"index":{"_id":"z1"}}"#, "\n", r#"{"title":"rust rust rust search","body":"rust","cat":"c3","rank":10}"#, "\n",
+        r#"{"index":{"_id":"z2"}}"#, "\n", r#"{"title":"other","cat":"c3","rank":10}"#, "\n",
+        r#"{"index":{"_id":"z3"}}"#, "\n", r#"{"title":"other","cat":"c3","rank":10}"#, "\n",
+        r#"{"index":{"_id":"z4"}}"#, "\n", r#"{"title":"other","cat":"shared","rank":10}"#, "\n",
+        r#"{"index":{"_id":"z5"}}"#, "\n", r#"{"title":"other","cat":"shared","rank":10}"#, "\n"
+    );
+    assert_eq!(send_ndjson(&app, "/mi-a/_bulk", nd_a).0, StatusCode::OK);
+    assert_eq!(send_ndjson(&app, "/mi-b/_bulk", nd_b).0, StatusCode::OK);
+
+    // Explicit `sort: ["_score"]` must rank `z1` (higher BM25) ahead of `a1` (not alphabetical!)
+    // AND `multi_match` referencing `body` (missing from `mi-a`) must succeed with 200.
+    let (s, r_score) = send_json(
+        &app,
+        Method::POST,
+        "/mi-*/_search",
+        Some(json!({
+            "query": { "multi_match": { "query": "rust", "fields": ["title", "body"] } },
+            "sort": ["_score"]
+        })),
+    );
+    assert_eq!(s, StatusCode::OK, "multi-index multi_match failed: {r_score}");
+    let hits = r_score["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["_id"], "z1");
+    assert_eq!(hits[1]["_id"], "a1");
+
+    // Multi-index `terms` with `size: 1` oversamples per shard so global #1 `"shared"` (2+2=4) wins over `c3` (3) and `c2` (2),
+    // AND numeric `terms` with `order: {"_key": "asc"}` sorts `2` before `10`!
+    let (s, r_terms) = send_json(
+        &app,
+        Method::POST,
+        "/mi-*/_search",
+        Some(json!({
+            "size": 0,
+            "aggs": {
+                "top_cat": { "terms": { "field": "cat", "size": 1 } },
+                "by_rank": { "terms": { "field": "rank", "order": { "_key": "asc" } } }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    let top_cat = r_terms["aggregations"]["top_cat"]["buckets"].as_array().unwrap();
+    assert_eq!(top_cat.len(), 1);
+    assert_eq!(top_cat[0]["key"], "shared");
+    assert_eq!(top_cat[0]["doc_count"], 4);
+    let by_rank = r_terms["aggregations"]["by_rank"]["buckets"].as_array().unwrap();
+    assert_eq!(by_rank[0]["key"].as_f64(), Some(2.0));
+    assert_eq!(by_rank[1]["key"].as_f64(), Some(10.0));
+
+    // 2. `match_phrase_prefix` enforces positional adjacency on committed segments
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/phrase_idx",
+        Some(json!({
+            "mappings": {
+                "properties": {
+                    "title": { "type": "text" },
+                    "cat": { "type": "keyword" },
+                    "price": { "type": "double" },
+                    "ts": { "type": "date" }
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    let now_iso = chrono::Utc::now().to_rfc3339();
+    let nd_p = format!(
+        "{{\"index\":{{\"_id\":\"1\"}}}}\n{{\"title\":\"quick brown fox jumps\",\"cat\":\"books\",\"price\":25.0,\"ts\":\"{now_iso}\"}}\n\
+         {{\"index\":{{\"_id\":\"2\"}}}}\n{{\"title\":\"fast car quick brown\",\"cat\":\"hardware\",\"price\":80.0,\"ts\":\"{now_iso}\"}}\n\
+         {{\"index\":{{\"_id\":\"3\"}}}}\n{{\"title\":\"rust engine guide\",\"cat\":\"books\",\"price\":50.0,\"ts\":\"{now_iso}\"}}\n"
+    );
+    assert_eq!(send_ndjson(&app, "/phrase_idx/_bulk", &nd_p).0, StatusCode::OK);
+
+    let (s, r_mpp) = send_json(
+        &app,
+        Method::POST,
+        "/phrase_idx/_search",
+        Some(json!({ "query": { "match_phrase_prefix": { "title": "quick brown f" } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r_mpp["hits"]["total"]["value"], 1);
+    assert_eq!(r_mpp["hits"]["hits"][0]["_id"], "1");
+
+    // 3. `bool` with fast range filter (`now/d-1d`..`now/d+2d`) + `must_not` AND + `should`
+    let (s, r_bool_not) = send_json(
+        &app,
+        Method::POST,
+        "/phrase_idx/_search",
+        Some(json!({
+            "query": {
+                "bool": {
+                    "filter": [{ "range": { "ts": { "gte": "now/d-1d", "lte": "now/d+2d" } } }],
+                    "must_not": [{ "term": { "cat": "hardware" } }]
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r_bool_not["hits"]["total"]["value"], 2);
+
+    let (s, r_bool_should) = send_json(
+        &app,
+        Method::POST,
+        "/phrase_idx/_search",
+        Some(json!({
+            "query": {
+                "bool": {
+                    "filter": [{ "range": { "ts": { "gte": "now/d-1d" } } }],
+                    "should": [{ "term": { "cat": "hardware" } }]
+                }
+            }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r_bool_should["hits"]["total"]["value"], 3);
+
+    // 4. `query_string` mixed `AND`/`OR` precedence, `field:(a OR b)`, and dangling `NOT`
+    let (s, r_qs1) = send_json(
+        &app,
+        Method::POST,
+        "/phrase_idx/_search",
+        Some(json!({
+            "query": { "query_string": { "query": "cat:books AND title:rust OR cat:hardware" } }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r_qs1["hits"]["total"]["value"], 2);
+
+    let (s, r_qs2) = send_json(
+        &app,
+        Method::POST,
+        "/phrase_idx/_search",
+        Some(json!({
+            "query": { "query_string": { "query": "cat:(books OR hardware)" } }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r_qs2["hits"]["total"]["value"], 3);
+
+    let (s, r_qs_not) = send_json(
+        &app,
+        Method::POST,
+        "/phrase_idx/_search",
+        Some(json!({ "query": { "query_string": { "query": "NOT" } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r_qs_not["hits"]["total"]["value"], 0);
+
+    // 5. `_reindex` does NOT truncate on `source.size` (scroll batch size), only `max_docs`
+    assert_eq!(send_json(&app, Method::PUT, "/re_dst", None).0, StatusCode::OK);
+    let (s, r_re) = send_json(
+        &app,
+        Method::POST,
+        "/_reindex",
+        Some(json!({
+            "source": { "index": "phrase_idx", "size": 1 },
+            "dest": { "index": "re_dst" }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r_re["total"], 3);
+
+    // 6. `PUT /_mapping` applies schema on pending index AND rejects adding `dense_vector` on active index
+    assert_eq!(send_json(&app, Method::PUT, "/lazy_map", None).0, StatusCode::OK);
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/lazy_map/_mapping",
+        Some(json!({ "properties": { "score_f": { "type": "double" } } })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    let (s, lm) = send_json(&app, Method::GET, "/lazy_map/_mapping", None);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(lm["lazy_map"]["mappings"]["properties"]["score_f"]["type"], "double");
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/lazy_map/_mapping",
+        Some(json!({ "properties": { "v": { "type": "dense_vector", "dims": 3 } } })),
+    );
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // 7. `create_index` rolls back completely if initial alias collides with existing index
+    let (s, _) = send_json(
+        &app,
+        Method::PUT,
+        "/atomic_idx",
+        Some(json!({ "aliases": { "lazy_map": {} } })),
+    );
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(app.dispatch(Method::HEAD, "/atomic_idx", &[]).status, StatusCode::NOT_FOUND);
+
+    // 8. kNN on `_source: false` index supports `sort`, `docvalue_fields`, `post_filter`, and empty-match `aggs`
+    assert_eq!(
+        send_json(
+            &app,
+            Method::PUT,
+            "/knn_nosrc",
+            Some(json!({
+                "mappings": {
+                    "_source": { "enabled": false },
+                    "properties": {
+                        "rank": { "type": "long" },
+                        "tag": { "type": "keyword" },
+                        "v": { "type": "dense_vector", "dims": 2, "similarity": "cosine" }
+                    }
+                }
+            })),
+        )
+        .0,
+        StatusCode::OK
+    );
+    let nd_k = concat!(
+        r#"{"index":{"_id":"k1"}}"#, "\n", r#"{"rank":30,"tag":"keep","v":[1.0,0.0]}"#, "\n",
+        r#"{"index":{"_id":"k2"}}"#, "\n", r#"{"rank":10,"tag":"keep","v":[0.9,0.1]}"#, "\n",
+        r#"{"index":{"_id":"k3"}}"#, "\n", r#"{"rank":20,"tag":"drop","v":[0.8,0.2]}"#, "\n"
+    );
+    assert_eq!(send_ndjson(&app, "/knn_nosrc/_bulk", nd_k).0, StatusCode::OK);
+
+    let (s, rk) = send_json(
+        &app,
+        Method::POST,
+        "/knn_nosrc/_search",
+        Some(json!({
+            "knn": { "field": "v", "query_vector": [1.0, 0.0], "k": 5, "num_candidates": 10 },
+            "post_filter": { "term": { "tag": "keep" } },
+            "sort": [{ "rank": "asc" }],
+            "docvalue_fields": ["rank"],
+            "aggs": { "avg_r": { "avg": { "field": "rank" } } }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK, "knn nosrc failed: {rk}");
+    let khits = rk["hits"]["hits"].as_array().unwrap();
+    assert_eq!(khits.len(), 2);
+    assert_eq!(khits[0]["_id"], "k2");
+    assert_eq!(khits[0]["fields"]["rank"][0], 10);
+    assert_eq!(khits[1]["_id"], "k1");
+    assert_eq!(khits[1]["fields"]["rank"][0], 30);
+    // Aggs run before post_filter -> (30+10+20)/3 = 20.0
+    assert!((rk["aggregations"]["avg_r"]["value"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+
+    // Empty kNN match still returns valid empty aggregation shells
+    let (s, rk_empty) = send_json(
+        &app,
+        Method::POST,
+        "/knn_nosrc/_search",
+        Some(json!({
+            "knn": {
+                "field": "v",
+                "query_vector": [1.0, 0.0],
+                "k": 5,
+                "filter": { "term": { "tag": "none_exist" } }
+            },
+            "aggs": { "avg_r": { "avg": { "field": "rank" } } }
+        })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rk_empty["hits"]["total"]["value"], 0);
+    assert!(rk_empty["aggregations"]["avg_r"].get("value").is_some());
+    assert!(rk_empty["aggregations"]["avg_r"]["value"].is_null());
+
+    // 9. `POST /_update` respects body `_source` array and `_source: false`, plus URI search combined `_source` + `_source_excludes`
+    assert_eq!(send_json(&app, Method::PUT, "/upd_idx", None).0, StatusCode::OK);
+    assert_eq!(
+        send_json(
+            &app,
+            Method::PUT,
+            "/upd_idx/_doc/1?refresh=true",
+            Some(json!({ "pub": "v1", "secret": "s1", "extra": "e1" })),
+        )
+        .0,
+        StatusCode::CREATED
+    );
+    let (s, u1) = send_json(
+        &app,
+        Method::POST,
+        "/upd_idx/_update/1?refresh=true",
+        Some(json!({ "doc": { "pub": "v2" }, "_source": ["pub"] })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(u1["get"]["_source"]["pub"], "v2");
+    assert!(u1["get"]["_source"].get("secret").is_none());
+
+    let (s, u2) = send_json(
+        &app,
+        Method::POST,
+        "/upd_idx/_update/1?refresh=true",
+        Some(json!({ "doc": { "pub": "v3" }, "_source": false })),
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert!(u2.get("get").is_none());
+
+    let (s, us) = send_json(
+        &app,
+        Method::GET,
+        "/upd_idx/_search?_source=pub,secret&_source_excludes=secret",
+        None,
+    );
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(us["hits"]["hits"][0]["_source"]["pub"], "v3");
+    assert!(us["hits"]["hits"][0]["_source"].get("secret").is_none());
+    assert!(us["hits"]["hits"][0]["_source"].get("extra").is_none());
+}

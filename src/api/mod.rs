@@ -229,6 +229,53 @@ impl ApiRouter {
         &self.metrics
     }
 
+    /// Returns `true` for routes that perform potentially blocking/CPU-heavy work (bulk ingest,
+    /// force merges, commits, reindex, delete-by-query, multi-search) and should run off the
+    /// `monoio` I/O reactor.
+    #[inline]
+    pub fn should_offload(&self, target: &str) -> bool {
+        let raw_path = match memchr::memchr(b'?', target.as_bytes()) {
+            Some(pos) => &target[..pos],
+            None => target,
+        };
+        let path = if raw_path.len() > 1 && raw_path.ends_with('/') {
+            &raw_path[..raw_path.len() - 1]
+        } else {
+            raw_path
+        };
+        match self.routes.at(path) {
+            Ok(m) => matches!(
+                *m.value,
+                RouteId::BulkGlobal
+                    | RouteId::IndexBulk
+                    | RouteId::ForceMergeGlobal
+                    | RouteId::IndexForceMerge
+                    | RouteId::RefreshGlobal
+                    | RouteId::IndexRefresh
+                    | RouteId::Reindex
+                    | RouteId::IndexDeleteByQuery
+                    | RouteId::MSearchGlobal
+                    | RouteId::IndexMSearch
+            ),
+            Err(_) => false,
+        }
+    }
+
+    /// Checks whether a target URI is `/_metrics` or `/metrics`.
+    #[inline]
+    pub fn is_metrics_target(target: &str) -> bool {
+        let raw_path = match memchr::memchr(b'?', target.as_bytes()) {
+            Some(pos) => &target[..pos],
+            None => target,
+        };
+        let path = if raw_path.len() > 1 && raw_path.ends_with('/') {
+            &raw_path[..raw_path.len() - 1]
+        } else {
+            raw_path
+        };
+        path == "/_metrics" || path == "/metrics"
+    }
+
     /// Dispatches a parsed HTTP request synchronously (without auth headers).
     #[inline]
     pub fn dispatch(&self, method: Method, target: &str, body: &[u8]) -> ApiResponse {
@@ -244,8 +291,17 @@ impl ApiRouter {
         body: &[u8],
         headers: RequestHeaders<'_>,
     ) -> ApiResponse {
+        struct InflightGuard<'a>(&'a MetricsRegistry);
+        impl Drop for InflightGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.dec_inflight();
+            }
+        }
+
         let start = Instant::now();
         self.metrics.inc_inflight();
+        let _inflight_guard = InflightGuard(&self.metrics);
 
         let (raw_path, query) = match memchr::memchr(b'?', target.as_bytes()) {
             Some(pos) => (&target[..pos], Some(&target[pos + 1..])),
@@ -268,7 +324,6 @@ impl ApiRouter {
                 .authorize(headers.authorization, headers.x_api_key, is_metrics_path)
         {
             let resp = ApiResponse::unauthorized(pretty);
-            self.metrics.dec_inflight();
             self.metrics.record(
                 if is_metrics_path {
                     MetricRoute::Metrics
@@ -293,7 +348,6 @@ impl ApiRouter {
                     }),
                     pretty,
                 );
-                self.metrics.dec_inflight();
                 self.metrics
                     .record(MetricRoute::Other, resp.status, start.elapsed());
                 return resp;
@@ -415,7 +469,6 @@ impl ApiRouter {
             Err(err) => ApiResponse::from_error(&err, pretty),
         };
 
-        self.metrics.dec_inflight();
         self.metrics
             .record(metric_route, resp.status, start.elapsed());
 

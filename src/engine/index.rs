@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 use chrono::Utc;
-use fxhash::{hash64, FxHashMap};
+use fxhash::FxHashMap;
 use serde_json::{json, Value};
 use tantivy::collector::TopDocs;
 use tantivy::query::TermQuery;
@@ -17,8 +17,6 @@ use crate::error::{EngineError, EngineResult};
 use crate::mapping::{json_to_tantivy_doc, DynamicMode, IndexMapping, SchemaFields};
 use crate::vector::VectorStore;
 
-const SEQ_NO_MASK: u64 = (1u64 << 40) - 1;
-
 #[derive(Debug, Clone, Copy)]
 pub struct DocMeta {
     pub version: u64,
@@ -26,24 +24,20 @@ pub struct DocMeta {
     pub primary_term: u64,
 }
 
-#[inline]
-fn pack_meta(version: u64, seq_no: u64) -> u64 {
-    ((version & 0x00FF_FFFF) << 40) | (seq_no & SEQ_NO_MASK)
-}
-
-#[inline]
-fn unpack_meta(packed: u64) -> DocMeta {
-    DocMeta {
-        version: (packed >> 40) & 0x00FF_FFFF,
-        seq_no: packed & SEQ_NO_MASK,
-        primary_term: 1,
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ConcurrencyCheck {
     pub if_seq_no: Option<u64>,
     pub if_primary_term: Option<u64>,
+}
+
+enum PendingVectorOp {
+    Sync(String, Vec<(String, Vec<f32>)>),
+    Delete(String),
+}
+
+struct WriterState {
+    writer: IndexWriter,
+    pending_vector_ops: Vec<PendingVectorOp>,
 }
 
 /// Lifecycle state of an index.
@@ -58,12 +52,13 @@ pub enum IndexLifecycle {
 /// Active Tantivy runtime for a single index.
 ///
 /// Memory & concurrency optimizations:
-/// - `doc_versions` packs `(version, seq_no)` into a single `u64` keyed by `fxhash::hash64(_id)`
-///   (~20 bytes/doc vs ~96 bytes/doc for `HashMap<String, DocMeta>`), also providing O(1)
-///   existence checks so `_bulk` never runs Tantivy searches or unnecessary `delete_term`s.
+/// - `doc_versions` maps exact `Box<str>` `_id`s (zero hash collisions, zero-alloc `&str` lookups,
+///   full 64-bit `version` and `seq_no`) to provide O(1) existence/version checks so `_bulk` never
+///   runs Tantivy searches or unnecessary `delete_term`s.
 /// - Read paths NEVER acquire `writer` mutex and skip `uncommitted_docs` when `dirty == false`.
 pub struct IndexRuntime {
     pub name: String,
+    pub uuid: String,
     pub schema: Schema,
     pub handles: SchemaFields,
     pub mapping: IndexMapping,
@@ -72,11 +67,14 @@ pub struct IndexRuntime {
     pub vectors: VectorStore,
     pub filter_cache: Arc<SegmentFilterCache>,
     pub searchable_write_buffer: bool,
-    writer: Mutex<IndexWriter>,
+    writer: Mutex<WriterState>,
     uncommitted_docs: RwLock<HashMap<String, Option<String>>>,
-    doc_versions: RwLock<FxHashMap<u64, u64>>,
+    doc_versions: RwLock<FxHashMap<Box<str>, (u64, u64)>>,
     seq_counter: AtomicU64,
     dirty: AtomicBool,
+    /// Set when an unstaged `?refresh=false` large bulk wrote docs directly to Tantivy without
+    /// staging them in `uncommitted_docs`, cleared on the next commit/refresh.
+    has_unstaged_writes: AtomicBool,
     /// Monotonically incremented whenever `reader.reload()` publishes a new segment snapshot.
     /// Used by the query cache for lock-free generation-based invalidation.
     reader_generation: AtomicU64,
@@ -85,6 +83,24 @@ pub struct IndexRuntime {
 impl IndexRuntime {
     pub fn create(
         name: String,
+        mapping: IndexMapping,
+        storage: &dyn IndexStorage,
+        writer_memory_bytes: usize,
+        searchable_write_buffer: bool,
+    ) -> EngineResult<Self> {
+        Self::create_with_uuid(
+            name,
+            uuid::Uuid::new_v4().to_string(),
+            mapping,
+            storage,
+            writer_memory_bytes,
+            searchable_write_buffer,
+        )
+    }
+
+    pub fn create_with_uuid(
+        name: String,
+        uuid: String,
         mapping: IndexMapping,
         storage: &dyn IndexStorage,
         writer_memory_bytes: usize,
@@ -104,6 +120,7 @@ impl IndexRuntime {
 
         Ok(Self {
             name,
+            uuid,
             schema,
             handles,
             mapping,
@@ -112,13 +129,66 @@ impl IndexRuntime {
             vectors,
             filter_cache: Arc::new(SegmentFilterCache::new(512)),
             searchable_write_buffer,
-            writer: Mutex::new(writer),
+            writer: Mutex::new(WriterState {
+                writer,
+                pending_vector_ops: Vec::new(),
+            }),
             uncommitted_docs: RwLock::new(HashMap::new()),
             doc_versions: RwLock::new(FxHashMap::default()),
             seq_counter: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
+            has_unstaged_writes: AtomicBool::new(false),
             reader_generation: AtomicU64::new(1),
         })
+    }
+
+    fn flush_pending_vectors(&self, ops: &mut Vec<PendingVectorOp>) -> EngineResult<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        for op in ops.drain(..) {
+            match op {
+                PendingVectorOp::Sync(id, vecs) => {
+                    self.vectors.sync_doc_vectors(&id, &vecs)?;
+                }
+                PendingVectorOp::Delete(id) => {
+                    self.vectors.delete_doc(&id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_vector_sync(
+        &self,
+        ws: &mut WriterState,
+        id: &str,
+        vectors: &[(String, Vec<f32>)],
+    ) -> EngineResult<()> {
+        if self.vectors.is_empty() {
+            return Ok(());
+        }
+        if self.searchable_write_buffer {
+            self.vectors.sync_doc_vectors(id, vectors)?;
+        } else {
+            // Validate upfront so errors return immediately, but defer visibility until commit.
+            self.vectors.validate_vectors(vectors)?;
+            ws.pending_vector_ops
+                .push(PendingVectorOp::Sync(id.to_string(), vectors.to_vec()));
+        }
+        Ok(())
+    }
+
+    fn record_vector_delete(&self, ws: &mut WriterState, id: &str) {
+        if self.vectors.is_empty() {
+            return;
+        }
+        if self.searchable_write_buffer {
+            self.vectors.delete_doc(id);
+        } else {
+            ws.pending_vector_ops
+                .push(PendingVectorOp::Delete(id.to_string()));
+        }
     }
 
     #[inline]
@@ -194,16 +264,22 @@ impl IndexRuntime {
 
     #[inline]
     pub fn doc_meta(&self, id: &str) -> Option<DocMeta> {
-        let key = hash64(id.as_bytes());
-        self.doc_versions
-            .read()
-            .ok()?
-            .get(&key)
-            .copied()
-            .map(unpack_meta)
+        let (version, seq_no) = self.doc_versions.read().ok()?.get(id).copied()?;
+        Some(DocMeta {
+            version,
+            seq_no,
+            primary_term: 1,
+        })
     }
 
+    /// Returns live searchable document count (exact tracked live count when dirty with a fully
+    /// staged write buffer; committed Tantivy count when clean or when unstaged bulk writes exist).
     pub fn num_docs(&self) -> u64 {
+        if self.has_searchable_buffer() && !self.has_unstaged_writes.load(Ordering::Acquire) {
+            if let Ok(g) = self.doc_versions.read() {
+                return g.len() as u64;
+            }
+        }
         self.reader.searcher().num_docs()
     }
 
@@ -290,16 +366,11 @@ impl IndexRuntime {
     }
 
     pub fn doc_exists(&self, id: &str) -> EngineResult<bool> {
-        let key = hash64(id.as_bytes());
-        if let Ok(g) = self.doc_versions.read() {
-            if !g.contains_key(&key) {
-                return Ok(false);
-            }
-            if !self.mapping.source_enabled {
-                return Ok(true);
-            }
-        }
-        Ok(self.get_doc_source(id)?.is_some())
+        let guard = self
+            .doc_versions
+            .read()
+            .map_err(|_| EngineError::Internal("doc_versions lock poisoned".to_string()))?;
+        Ok(guard.contains_key(id))
     }
 
     fn verify_concurrency(&self, id: &str, check: ConcurrencyCheck) -> EngineResult<()> {
@@ -332,50 +403,54 @@ impl IndexRuntime {
     }
 
     #[inline]
-    fn record_doc_version(&self, id: &str) -> (bool, DocMeta) {
-        let key = hash64(id.as_bytes());
+    fn record_doc_version(&self, id: &str) -> EngineResult<(bool, DocMeta)> {
         let seq_no = self.seq_counter.fetch_add(1, Ordering::Relaxed);
-        let mut versions = self.doc_versions.write().unwrap();
-        let prev_ver = versions
-            .get(&key)
-            .copied()
-            .map(|p| unpack_meta(p).version);
-        let existed = prev_ver.is_some();
-        let version = prev_ver.unwrap_or(0) + 1;
-        versions.insert(key, pack_meta(version, seq_no));
-        (
+        let mut versions = self
+            .doc_versions
+            .write()
+            .map_err(|_| EngineError::Internal("doc_versions lock poisoned".to_string()))?;
+        let (existed, version) = if let Some(entry) = versions.get_mut(id) {
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = seq_no;
+            (true, entry.0)
+        } else {
+            versions.insert(id.into(), (1, seq_no));
+            (false, 1)
+        };
+        Ok((
             existed,
             DocMeta {
                 version,
                 seq_no,
                 primary_term: 1,
             },
-        )
+        ))
     }
 
     #[inline]
-    fn remove_doc_version(&self, id: &str) -> (bool, DocMeta) {
-        let key = hash64(id.as_bytes());
+    fn remove_doc_version(&self, id: &str) -> EngineResult<(bool, DocMeta)> {
         let seq_no = self.seq_counter.fetch_add(1, Ordering::Relaxed);
-        let mut versions = self.doc_versions.write().unwrap();
-        let prev = versions.remove(&key).map(unpack_meta);
-        match prev {
-            Some(m) => (
+        let mut versions = self
+            .doc_versions
+            .write()
+            .map_err(|_| EngineError::Internal("doc_versions lock poisoned".to_string()))?;
+        match versions.remove(id) {
+            Some((prev_ver, _)) => Ok((
                 true,
                 DocMeta {
-                    version: m.version + 1,
+                    version: prev_ver.saturating_add(1),
                     seq_no,
                     primary_term: 1,
                 },
-            ),
-            None => (
+            )),
+            None => Ok((
                 false,
                 DocMeta {
                     version: 1,
                     seq_no,
                     primary_term: 1,
                 },
-            ),
+            )),
         }
     }
 
@@ -413,27 +488,35 @@ impl IndexRuntime {
             );
         }
 
-        let mut writer = self
+        let mut ws = self
             .writer
             .lock()
             .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
 
         self.verify_concurrency(id, check)?;
-        if !doc_vectors.is_empty() {
-            self.vectors.upsert_vectors(id, &doc_vectors)?;
+        if !self.vectors.is_empty() {
+            self.vectors.validate_vectors(&doc_vectors)?;
         }
-        let (existed, meta) = self.record_doc_version(id);
+        let existed = self
+            .doc_versions
+            .read()
+            .map_err(|_| EngineError::Internal("doc_versions lock poisoned".to_string()))?
+            .contains_key(id);
 
         if existed {
             let id_term = Term::from_field_text(self.handles.id_field, id);
-            writer.delete_term(id_term);
+            ws.writer.delete_term(id_term);
         }
-        writer.add_document(doc)?;
+        ws.writer.add_document(doc)?;
+        self.record_vector_sync(&mut ws, id, &doc_vectors)?;
+        let (_, meta) = self.record_doc_version(id)?;
 
         if refresh_immediately {
-            writer.commit()?;
+            ws.writer.commit()?;
+            self.flush_pending_vectors(&mut ws.pending_vector_ops)?;
             self.reload_reader()?;
             self.dirty.store(false, Ordering::Release);
+            self.has_unstaged_writes.store(false, Ordering::Release);
             let mut pending = self.uncommitted_docs.write().map_err(|_| {
                 EngineError::Internal("uncommitted_docs lock poisoned".to_string())
             })?;
@@ -467,7 +550,7 @@ impl IndexRuntime {
         let (doc, _, doc_vectors) =
             json_to_tantivy_doc(id, source, &raw_source, &self.mapping, &self.handles)?;
 
-        let mut writer = self
+        let mut ws = self
             .writer
             .lock()
             .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
@@ -480,16 +563,19 @@ impl IndexRuntime {
             )));
         }
 
-        if !doc_vectors.is_empty() {
-            self.vectors.upsert_vectors(id, &doc_vectors)?;
+        if !self.vectors.is_empty() {
+            self.vectors.validate_vectors(&doc_vectors)?;
         }
-        writer.add_document(doc)?;
-        let (_, meta) = self.record_doc_version(id);
+        ws.writer.add_document(doc)?;
+        self.record_vector_sync(&mut ws, id, &doc_vectors)?;
+        let (_, meta) = self.record_doc_version(id)?;
 
         if refresh_immediately {
-            writer.commit()?;
+            ws.writer.commit()?;
+            self.flush_pending_vectors(&mut ws.pending_vector_ops)?;
             self.reload_reader()?;
             self.dirty.store(false, Ordering::Release);
+            self.has_unstaged_writes.store(false, Ordering::Release);
             let mut pending = self.uncommitted_docs.write().map_err(|_| {
                 EngineError::Internal("uncommitted_docs lock poisoned".to_string())
             })?;
@@ -521,7 +607,7 @@ impl IndexRuntime {
             ));
         }
 
-        let mut writer = self
+        let mut ws = self
             .writer
             .lock()
             .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
@@ -547,20 +633,23 @@ impl IndexRuntime {
         let (doc, _, doc_vectors) =
             json_to_tantivy_doc(id, &merged, &raw_source, &self.mapping, &self.handles)?;
 
-        if !doc_vectors.is_empty() {
-            self.vectors.upsert_vectors(id, &doc_vectors)?;
+        if !self.vectors.is_empty() {
+            self.vectors.validate_vectors(&doc_vectors)?;
         }
         if existed {
             let id_term = Term::from_field_text(self.handles.id_field, id);
-            writer.delete_term(id_term);
+            ws.writer.delete_term(id_term);
         }
-        writer.add_document(doc)?;
-        let (_, meta) = self.record_doc_version(id);
+        ws.writer.add_document(doc)?;
+        self.record_vector_sync(&mut ws, id, &doc_vectors)?;
+        let (_, meta) = self.record_doc_version(id)?;
 
         if refresh_immediately {
-            writer.commit()?;
+            ws.writer.commit()?;
+            self.flush_pending_vectors(&mut ws.pending_vector_ops)?;
             self.reload_reader()?;
             self.dirty.store(false, Ordering::Release);
+            self.has_unstaged_writes.store(false, Ordering::Release);
             let mut pending = self.uncommitted_docs.write().map_err(|_| {
                 EngineError::Internal("uncommitted_docs lock poisoned".to_string())
             })?;
@@ -577,41 +666,51 @@ impl IndexRuntime {
     }
 
     pub fn delete_doc(&self, id: &str, refresh_immediately: bool) -> EngineResult<(bool, DocMeta)> {
-        let mut writer = self
+        let mut ws = self
             .writer
             .lock()
             .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
 
-        let (existed, meta) = self.remove_doc_version(id);
-        if !existed {
-            return Ok((false, meta));
+        if !self.doc_exists(id)? {
+            let seq_no = self.seq_counter.fetch_add(1, Ordering::Relaxed);
+            return Ok((
+                false,
+                DocMeta {
+                    version: 1,
+                    seq_no,
+                    primary_term: 1,
+                },
+            ));
         }
+
+        // Stage tombstone before removing from `doc_versions` so concurrent readers never observe
+        // a torn state where `doc_exists` is false while `get_doc_raw_source` still sees the doc.
+        if !refresh_immediately && (self.mapping.source_enabled || self.searchable_write_buffer) {
+            let mut pending = self.uncommitted_docs.write().map_err(|_| {
+                EngineError::Internal("uncommitted_docs lock poisoned".to_string())
+            })?;
+            pending.insert(id.to_string(), None);
+            self.dirty.store(true, Ordering::Release);
+        }
+
+        let (_, meta) = self.remove_doc_version(id)?;
 
         let id_term = Term::from_field_text(self.handles.id_field, id);
-        writer.delete_term(id_term);
-        if !self.vectors.is_empty() {
-            self.vectors.delete_doc(id);
-        }
+        ws.writer.delete_term(id_term);
+        self.record_vector_delete(&mut ws, id);
 
         if refresh_immediately {
-            writer.commit()?;
+            ws.writer.commit()?;
+            self.flush_pending_vectors(&mut ws.pending_vector_ops)?;
             self.reload_reader()?;
             self.dirty.store(false, Ordering::Release);
+            self.has_unstaged_writes.store(false, Ordering::Release);
             let mut pending = self
                 .uncommitted_docs
                 .write()
                 .map_err(|_| EngineError::Internal("uncommitted_docs lock poisoned".to_string()))?;
             pending.clear();
         } else {
-            if self.mapping.source_enabled || self.searchable_write_buffer {
-                let mut pending = self
-                    .uncommitted_docs
-                    .write()
-                    .map_err(|_| {
-                        EngineError::Internal("uncommitted_docs lock poisoned".to_string())
-                    })?;
-                pending.insert(id.to_string(), None);
-            }
             self.dirty.store(true, Ordering::Release);
         }
 
@@ -634,7 +733,7 @@ impl IndexRuntime {
     where
         F: FnOnce(&mut BulkWriterContext<'_>) -> R,
     {
-        let mut writer = self
+        let mut ws = self
             .writer
             .lock()
             .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
@@ -645,34 +744,53 @@ impl IndexRuntime {
 
         let mut ctx = BulkWriterContext {
             runtime: self,
-            writer: &mut writer,
+            ws: &mut ws,
             versions,
+            commit_at_end,
             staged_docs: HashMap::new(),
+            evicted_docs: Vec::new(),
+            has_unstaged: false,
             mutated: false,
         };
 
         let result = f(&mut ctx);
         let mutated = ctx.mutated;
+        let has_unstaged = ctx.has_unstaged;
         let staged_docs = std::mem::take(&mut ctx.staged_docs);
+        let evicted_docs = std::mem::take(&mut ctx.evicted_docs);
         drop(ctx);
 
         if commit_at_end {
             if mutated || self.dirty.load(Ordering::Acquire) {
-                writer.commit()?;
+                ws.writer.commit()?;
+                self.flush_pending_vectors(&mut ws.pending_vector_ops)?;
                 self.reload_reader()?;
                 self.dirty.store(false, Ordering::Release);
+                self.has_unstaged_writes.store(false, Ordering::Release);
                 let mut pending = self.uncommitted_docs.write().map_err(|_| {
                     EngineError::Internal("uncommitted_docs lock poisoned".to_string())
                 })?;
                 pending.clear();
             }
         } else if mutated {
-            if !staged_docs.is_empty()
+            if has_unstaged {
+                self.has_unstaged_writes.store(true, Ordering::Release);
+            }
+            if (!staged_docs.is_empty() || !evicted_docs.is_empty())
                 && (self.mapping.source_enabled || self.searchable_write_buffer)
             {
                 let mut pending = self.uncommitted_docs.write().map_err(|_| {
                     EngineError::Internal("uncommitted_docs lock poisoned".to_string())
                 })?;
+                if !evicted_docs.is_empty() && !pending.is_empty() {
+                    // Replace previously staged entries with tombstones so an older committed
+                    // document cannot resurface while the newer unstaged write awaits refresh.
+                    for id in evicted_docs {
+                        if let Some(slot) = pending.get_mut(&id) {
+                            *slot = None;
+                        }
+                    }
+                }
                 pending.extend(staged_docs);
             }
             self.dirty.store(true, Ordering::Release);
@@ -683,14 +801,16 @@ impl IndexRuntime {
 
     pub fn refresh(&self) -> EngineResult<()> {
         if self.dirty.load(Ordering::Acquire) {
-            let mut writer = self
+            let mut ws = self
                 .writer
                 .lock()
                 .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
             if self.dirty.load(Ordering::Acquire) {
-                writer.commit()?;
+                ws.writer.commit()?;
+                self.flush_pending_vectors(&mut ws.pending_vector_ops)?;
                 self.reload_reader()?;
                 self.dirty.store(false, Ordering::Release);
+                self.has_unstaged_writes.store(false, Ordering::Release);
                 let mut pending = self.uncommitted_docs.write().map_err(|_| {
                     EngineError::Internal("uncommitted_docs lock poisoned".to_string())
                 })?;
@@ -714,14 +834,19 @@ impl IndexRuntime {
     /// (default `1`), reducing segment fan-out, search latency, and memory overhead.
     pub fn force_merge(&self, max_num_segments: usize) -> EngineResult<()> {
         let target = max_num_segments.max(1);
-        let mut writer = self
+        let mut ws = self
             .writer
             .lock()
             .map_err(|_| EngineError::Internal("writer mutex poisoned".to_string()))?;
 
         if self.dirty.load(Ordering::Acquire) {
-            writer.commit()?;
+            ws.writer.commit()?;
+            self.flush_pending_vectors(&mut ws.pending_vector_ops)?;
+            // Reload reader BEFORE clearing dirty/uncommitted_docs so readers never lose visibility
+            // of freshly committed writes while the merge runs!
+            self.reload_reader()?;
             self.dirty.store(false, Ordering::Release);
+            self.has_unstaged_writes.store(false, Ordering::Release);
             let mut pending = self
                 .uncommitted_docs
                 .write()
@@ -741,9 +866,9 @@ impl IndexRuntime {
             if to_merge.len() < 2 {
                 break;
             }
-            match writer.merge(to_merge).wait() {
+            match ws.writer.merge(to_merge).wait() {
                 Ok(_) => {
-                    writer.commit()?;
+                    ws.writer.commit()?;
                     break;
                 }
                 Err(tantivy::TantivyError::InvalidArgument(_)) if attempt + 1 < 8 => {
@@ -757,17 +882,21 @@ impl IndexRuntime {
         }
 
         self.reload_reader()?;
-        // Release old pre-merge segment buffers immediately in RamDirectory.
-        let _ = writer.garbage_collect_files().wait();
+        // Release old pre-merge segment buffers immediately in RamDirectory and compact HNSW tombstones.
+        let _ = ws.writer.garbage_collect_files().wait();
+        self.vectors.compact();
         Ok(())
     }
 }
 
 pub struct BulkWriterContext<'a> {
     runtime: &'a IndexRuntime,
-    writer: &'a mut IndexWriter,
-    versions: RwLockWriteGuard<'a, FxHashMap<u64, u64>>,
+    ws: &'a mut WriterState,
+    versions: RwLockWriteGuard<'a, FxHashMap<Box<str>, (u64, u64)>>,
+    commit_at_end: bool,
     staged_docs: HashMap<String, Option<String>>,
+    evicted_docs: Vec<String>,
+    has_unstaged: bool,
     mutated: bool,
 }
 
@@ -777,19 +906,18 @@ impl<'a> BulkWriterContext<'a> {
         self.versions.reserve(additional);
     }
 
-    /// Fast O(1) existence check using the locked `doc_versions` table (zero Tantivy searches!).
+    /// Fast O(1) existence check using the locked exact `doc_versions` table (zero Tantivy searches!).
     #[inline]
     fn record_version(&mut self, id: &str) -> (bool, DocMeta) {
-        let key = hash64(id.as_bytes());
         let seq_no = self.runtime.seq_counter.fetch_add(1, Ordering::Relaxed);
-        let prev_ver = self
-            .versions
-            .get(&key)
-            .copied()
-            .map(|p| unpack_meta(p).version);
-        let existed = prev_ver.is_some();
-        let version = prev_ver.unwrap_or(0) + 1;
-        self.versions.insert(key, pack_meta(version, seq_no));
+        let (existed, version) = if let Some(entry) = self.versions.get_mut(id) {
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = seq_no;
+            (true, entry.0)
+        } else {
+            self.versions.insert(id.into(), (1, seq_no));
+            (false, 1)
+        };
         (
             existed,
             DocMeta {
@@ -807,8 +935,7 @@ impl<'a> BulkWriterContext<'a> {
                 None => Ok(None),
             };
         }
-        let key = hash64(id.as_bytes());
-        if !self.versions.contains_key(&key) {
+        if !self.versions.contains_key(id) {
             return Ok(None);
         }
         self.runtime.get_doc_source(id)
@@ -824,17 +951,27 @@ impl<'a> BulkWriterContext<'a> {
         vectors: &[(String, Vec<f32>)],
         stage_raw: Option<&str>,
     ) -> EngineResult<(bool, DocMeta)> {
-        if !vectors.is_empty() {
-            self.runtime.vectors.upsert_vectors(id, vectors)?;
+        if !self.runtime.vectors.is_empty() {
+            self.runtime.vectors.validate_vectors(vectors)?;
         }
-        let (existed, meta) = self.record_version(id);
+        let existed = self.versions.contains_key(id);
         if existed {
             let id_term = Term::from_field_text(self.runtime.handles.id_field, id);
-            self.writer.delete_term(id_term);
+            self.ws.writer.delete_term(id_term);
         }
-        self.writer.add_document(doc)?;
-        if let Some(raw) = stage_raw {
-            self.staged_docs.insert(id.to_string(), Some(raw.to_string()));
+        self.ws.writer.add_document(doc)?;
+        self.runtime.record_vector_sync(self.ws, id, vectors)?;
+        let (_, meta) = self.record_version(id);
+        if !self.commit_at_end {
+            if let Some(raw) = stage_raw {
+                self.staged_docs.insert(id.to_string(), Some(raw.to_string()));
+            } else {
+                self.staged_docs.remove(id);
+                self.has_unstaged = true;
+                if self.runtime.dirty.load(Ordering::Acquire) {
+                    self.evicted_docs.push(id.to_string());
+                }
+            }
         }
         self.mutated = true;
         Ok((existed, meta))
@@ -847,8 +984,7 @@ impl<'a> BulkWriterContext<'a> {
         vectors: &[(String, Vec<f32>)],
         stage_raw: Option<&str>,
     ) -> EngineResult<DocMeta> {
-        let key = hash64(id.as_bytes());
-        if self.versions.contains_key(&key) && self.get_current_doc(id)?.is_some() {
+        if self.versions.contains_key(id) {
             return Err(EngineError::VersionConflict(format!(
                 "[{}]: document already exists",
                 id
@@ -868,13 +1004,17 @@ impl<'a> BulkWriterContext<'a> {
             &self.runtime.mapping,
             &self.runtime.handles,
         )?;
-        self.upsert_prebuilt(id, doc, &vectors, Some(&raw_source))
+        let stage = if !self.commit_at_end && self.staged_docs.len() < 10_000 {
+            Some(raw_source.as_str())
+        } else {
+            None
+        };
+        self.upsert_prebuilt(id, doc, &vectors, stage)
     }
 
     pub fn delete(&mut self, id: &str) -> EngineResult<(bool, DocMeta)> {
-        let key = hash64(id.as_bytes());
         let seq_no = self.runtime.seq_counter.fetch_add(1, Ordering::Relaxed);
-        let Some(prev) = self.versions.remove(&key).map(unpack_meta) else {
+        let Some((prev_ver, _)) = self.versions.remove(id) else {
             return Ok((
                 false,
                 DocMeta {
@@ -885,16 +1025,16 @@ impl<'a> BulkWriterContext<'a> {
             ));
         };
         let id_term = Term::from_field_text(self.runtime.handles.id_field, id);
-        self.writer.delete_term(id_term);
-        if !self.runtime.vectors.is_empty() {
-            self.runtime.vectors.delete_doc(id);
+        self.ws.writer.delete_term(id_term);
+        self.runtime.record_vector_delete(self.ws, id);
+        if !self.commit_at_end {
+            self.staged_docs.insert(id.to_string(), None);
         }
-        self.staged_docs.insert(id.to_string(), None);
         self.mutated = true;
         Ok((
             true,
             DocMeta {
-                version: prev.version + 1,
+                version: prev_ver.saturating_add(1),
                 seq_no,
                 primary_term: 1,
             },
@@ -914,7 +1054,7 @@ pub struct ManagedIndex {
 impl ManagedIndex {
     pub fn new_ready(runtime: IndexRuntime, settings: Option<Value>) -> Self {
         let name = runtime.name.clone();
-        let uuid = uuid::Uuid::new_v4().to_string();
+        let uuid = runtime.uuid.clone();
         let creation_date_ms = Utc::now().timestamp_millis();
         let merged_settings = build_default_settings(&name, &uuid, creation_date_ms, settings);
         Self {
@@ -986,6 +1126,62 @@ impl ManagedIndex {
         }
     }
 
+    /// Applies an explicit `PUT /_mapping` spec to a `Pending` index (initializing its runtime
+    /// immediately if `properties` were supplied, or updating `dynamic`/`_source` defaults).
+    /// Returns `Ok(Some(rt))` if the index was already initialized so callers can validate schema
+    /// immutability against the existing runtime.
+    pub fn apply_mapping_if_pending(
+        &self,
+        spec: &crate::models::MappingsSpec,
+        storage: &dyn IndexStorage,
+        writer_memory_bytes: usize,
+        searchable_write_buffer: bool,
+    ) -> EngineResult<Option<Arc<IndexRuntime>>> {
+        if let Some(rt) = self.runtime_if_ready()? {
+            return Ok(Some(rt));
+        }
+
+        let mut guard = self
+            .lifecycle
+            .write()
+            .map_err(|_| EngineError::Internal("index lifecycle lock poisoned".to_string()))?;
+        match &mut *guard {
+            IndexLifecycle::Ready(rt) => Ok(Some(Arc::clone(rt))),
+            IndexLifecycle::Pending {
+                dynamic,
+                source_enabled,
+            } => {
+                let effective_dynamic = if spec.dynamic.is_some() {
+                    IndexMapping::dynamic_from_spec(Some(spec))?
+                } else {
+                    *dynamic
+                };
+                let effective_source = if spec._source.is_some() {
+                    IndexMapping::source_enabled_from_spec(Some(spec))
+                } else {
+                    *source_enabled
+                };
+                if let Some(mut mapping) = IndexMapping::from_spec(Some(spec))? {
+                    mapping.dynamic = effective_dynamic;
+                    mapping.source_enabled = effective_source;
+                    let rt = Arc::new(IndexRuntime::create_with_uuid(
+                        self.name.clone(),
+                        self.uuid.clone(),
+                        mapping,
+                        storage,
+                        writer_memory_bytes,
+                        searchable_write_buffer,
+                    )?);
+                    *guard = IndexLifecycle::Ready(rt);
+                } else {
+                    *dynamic = effective_dynamic;
+                    *source_enabled = effective_source;
+                }
+                Ok(None)
+            }
+        }
+    }
+
     pub fn get_or_init_runtime(
         &self,
         first_doc: &Value,
@@ -1009,8 +1205,9 @@ impl ManagedIndex {
             } => {
                 let mapping =
                     IndexMapping::infer_from_document(first_doc, *dynamic, *source_enabled)?;
-                let rt = Arc::new(IndexRuntime::create(
+                let rt = Arc::new(IndexRuntime::create_with_uuid(
                     self.name.clone(),
+                    self.uuid.clone(),
                     mapping,
                     storage,
                     writer_memory_bytes,

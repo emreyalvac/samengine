@@ -3,7 +3,8 @@ use std::ops::Bound;
 use serde_json::{Map, Value};
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, EnableScoring, Explanation,
-    Occur, PhraseQuery, Query, RangeQuery, RegexQuery, Scorer, TermQuery, TermSetQuery, Weight,
+    Occur, PhrasePrefixQuery, PhraseQuery, Query, RangeQuery, RegexQuery, Scorer, TermQuery,
+    TermSetQuery, Weight,
 };
 use tantivy::schema::{IndexRecordOption, Type};
 use tantivy::{DocId, DocSet, Score, SegmentReader, Term, TERMINATED};
@@ -33,6 +34,11 @@ pub enum QueryNode {
         boost: Option<f32>,
     },
     MatchPhrase {
+        field: String,
+        query: String,
+        boost: Option<f32>,
+    },
+    MatchPhrasePrefix {
         field: String,
         query: String,
         boost: Option<f32>,
@@ -117,7 +123,8 @@ pub fn parse_query(value: &Value) -> EngineResult<QueryNode> {
         "match_all" => parse_match_all(body),
         "match_none" => Ok(QueryNode::MatchNone),
         "match" => parse_match(body),
-        "match_phrase" | "match_phrase_prefix" => parse_match_phrase(body),
+        "match_phrase" => parse_match_phrase(body, false),
+        "match_phrase_prefix" => parse_match_phrase(body, true),
         "multi_match" => parse_multi_match(body),
         "term" => parse_term(body),
         "terms" => parse_terms(body),
@@ -233,41 +240,53 @@ fn parse_match(body: &Value) -> EngineResult<QueryNode> {
     }
 }
 
-fn parse_match_phrase(body: &Value) -> EngineResult<QueryNode> {
+fn parse_match_phrase(body: &Value, is_prefix: bool) -> EngineResult<QueryNode> {
+    let ctx = if is_prefix {
+        "match_phrase_prefix"
+    } else {
+        "match_phrase"
+    };
     let obj = body.as_object().ok_or_else(|| {
-        EngineError::QueryParsing("match_phrase body must be a JSON object".to_string())
+        EngineError::QueryParsing(format!("{ctx} body must be a JSON object"))
     })?;
     if obj.len() != 1 {
-        return Err(EngineError::QueryParsing(
-            "match_phrase must target exactly one field".to_string(),
-        ));
+        return Err(EngineError::QueryParsing(format!(
+            "{ctx} must target exactly one field"
+        )));
     }
     let (field, spec) = obj.iter().next().unwrap();
-    match spec {
-        Value::String(s) => Ok(QueryNode::MatchPhrase {
-            field: field.clone(),
-            query: s.clone(),
-            boost: None,
-        }),
+    let (query, boost) = match spec {
+        Value::String(s) => (s.clone(), None),
         Value::Object(map) => {
             let q = map
                 .get("query")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
                     EngineError::QueryParsing(format!(
-                        "[match_phrase] on [{field}] requires string [query]"
+                        "[{ctx}] on [{field}] requires string [query]"
                     ))
                 })?
                 .to_string();
-            Ok(QueryNode::MatchPhrase {
-                field: field.clone(),
-                query: q,
-                boost: parse_boost(map)?,
-            })
+            (q, parse_boost(map)?)
         }
-        _ => Err(EngineError::QueryParsing(format!(
-            "[match_phrase] on [{field}] expects a string or object"
-        ))),
+        _ => {
+            return Err(EngineError::QueryParsing(format!(
+                "[{ctx}] on [{field}] expects a string or object"
+            )));
+        }
+    };
+    if is_prefix {
+        Ok(QueryNode::MatchPhrasePrefix {
+            field: field.clone(),
+            query,
+            boost,
+        })
+    } else {
+        Ok(QueryNode::MatchPhrase {
+            field: field.clone(),
+            query,
+            boost,
+        })
     }
 }
 
@@ -724,6 +743,13 @@ pub fn build_tantivy_query(
             query,
             boost,
         } => {
+            if field == "_id" {
+                let term = Term::from_field_text(runtime.handles.id_field, query);
+                return Ok(apply_boost(
+                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                    *boost,
+                ));
+            }
             let Some(ftype) = lookup_field_type_opt(runtime, field)? else {
                 return Ok(Box::new(EmptyQuery));
             };
@@ -754,24 +780,67 @@ pub fn build_tantivy_query(
             Ok(apply_boost(built, *boost))
         }
 
+        QueryNode::MatchPhrasePrefix {
+            field,
+            query,
+            boost,
+        } => {
+            if field == "_id" {
+                let pattern = format!("{}.*", escape_regex(query));
+                let rq = RegexQuery::from_pattern(&pattern, runtime.handles.id_field)
+                    .map_err(|e| EngineError::QueryParsing(format!("invalid prefix pattern: {e}")))?;
+                return Ok(apply_boost(Box::new(rq), *boost));
+            }
+            let Some(ftype) = lookup_field_type_opt(runtime, field)? else {
+                return Ok(Box::new(EmptyQuery));
+            };
+            let handle = runtime.handles.fields[field];
+            let built: Box<dyn Query> = match ftype {
+                FieldType::Text => {
+                    let tokens = tokenize_text(runtime, handle, query)?;
+                    if tokens.is_empty() {
+                        Box::new(EmptyQuery)
+                    } else {
+                        let terms: Vec<Term> = tokens
+                            .iter()
+                            .map(|t| Term::from_field_text(handle, t))
+                            .collect();
+                        Box::new(PhrasePrefixQuery::new(terms))
+                    }
+                }
+                FieldType::Keyword => {
+                    let pattern = format!("{}.*", escape_regex(query));
+                    let rq = RegexQuery::from_pattern(&pattern, handle).map_err(|e| {
+                        EngineError::QueryParsing(format!("invalid prefix pattern: {e}"))
+                    })?;
+                    Box::new(rq)
+                }
+                _ => {
+                    let term = value_to_term(handle, field, ftype, &Value::String(query.clone()))?;
+                    Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
+                }
+            };
+            Ok(apply_boost(built, *boost))
+        }
+
         QueryNode::MultiMatch {
             query,
             fields,
             operator,
             boost,
         } => {
-            let target_fields = expand_query_fields(runtime, fields);
+            let target_fields = expand_query_fields_best_effort(runtime, fields);
             if target_fields.is_empty() {
                 return Ok(Box::new(EmptyQuery));
             }
             let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
             let qval = Value::String(query.clone());
-            for (fname, ftype) in target_fields {
+            for (fname, ftype, fboost) in target_fields {
                 if let Some(&handle) = runtime.handles.fields.get(&fname) {
                     if let Ok(q) =
                         build_field_match_query(runtime, handle, &fname, ftype, &qval, *operator)
                     {
-                        clauses.push((Occur::Should, q));
+                        clauses.push((Occur::Should, apply_boost(q, fboost)));
                     }
                 }
             }
@@ -862,7 +931,7 @@ pub fn build_tantivy_query(
                 (runtime.handles.fields[field], ftype == FieldType::Text)
             };
             let needle = if is_text {
-                crate::simd::to_ascii_lowercase(value)
+                lowercase_text(value)
             } else {
                 value.clone()
             };
@@ -892,7 +961,7 @@ pub fn build_tantivy_query(
                 (runtime.handles.fields[field], ftype == FieldType::Text)
             };
             let raw = if is_text {
-                crate::simd::to_ascii_lowercase(value)
+                lowercase_text(value)
             } else {
                 value.clone()
             };
@@ -908,68 +977,8 @@ pub fn build_tantivy_query(
             operator,
             boost,
         } => {
-            let trimmed = query.trim();
-            if trimmed.is_empty() || trimmed == "*" || trimmed == "*:*" {
-                return Ok(apply_boost(Box::new(AllQuery), *boost));
-            }
-            // Support simple `field:value` syntax from Kibana search bar.
-            if let Some((f_part, v_part)) = trimmed.split_once(':') {
-                let f_clean = f_part.trim();
-                let v_clean = v_part.trim().trim_matches('"');
-                if !f_clean.is_empty()
-                    && !f_clean.contains(' ')
-                    && (f_clean == "_id" || runtime.mapping.field_type(f_clean).is_some())
-                {
-                    if v_clean == "*" {
-                        return build_tantivy_query(
-                            &QueryNode::Exists {
-                                field: f_clean.to_string(),
-                            },
-                            runtime,
-                        );
-                    }
-                    if v_clean.contains('*') || v_clean.contains('?') {
-                        return build_tantivy_query(
-                            &QueryNode::Wildcard {
-                                field: f_clean.to_string(),
-                                value: v_clean.to_string(),
-                                boost: *boost,
-                            },
-                            runtime,
-                        );
-                    }
-                    return build_tantivy_query(
-                        &QueryNode::Match {
-                            field: f_clean.to_string(),
-                            query: Value::String(v_clean.to_string()),
-                            operator: *operator,
-                            boost: *boost,
-                        },
-                        runtime,
-                    );
-                }
-            }
-
-            // Fallback: search across specified (or all text/keyword) fields.
-            let target_fields = expand_query_fields(runtime, fields);
-            if target_fields.is_empty() {
-                return Ok(Box::new(EmptyQuery));
-            }
-            let qval = Value::String(trimmed.to_string());
-            let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-            for (fname, ftype) in target_fields {
-                if let Some(&handle) = runtime.handles.fields.get(&fname) {
-                    if let Ok(q) =
-                        build_field_match_query(runtime, handle, &fname, ftype, &qval, *operator)
-                    {
-                        clauses.push((Occur::Should, q));
-                    }
-                }
-            }
-            if clauses.is_empty() {
-                return Ok(Box::new(EmptyQuery));
-            }
-            Ok(apply_boost(Box::new(BooleanQuery::new(clauses)), *boost))
+            let lowered = lower_query_string_expr(query, fields, *operator, *boost, runtime);
+            build_tantivy_query(&lowered, runtime)
         }
 
         QueryNode::Range {
@@ -1231,19 +1240,18 @@ pub fn build_tantivy_query(
                 }
             }
 
-            // In ES, a bool query containing only `must_not` (or only fast range filters) starts
-            // from AllQuery before applying post-filters / exclusions.
+            // In ES, a bool query with no positive `Occur::Must` clause in `clauses` and
+            // `minimum_should_match == 0` (including pure `must_not`, `should` with msm=0, or
+            // `must`/`filter` clauses that all lowered to `fast_range_filters`) starts from
+            // `AllQuery` before applying optional `should` boosts, `must_not`, and fast filters.
+            let has_positive_must = clauses.iter().any(|(o, _)| *o == Occur::Must);
             if clauses.is_empty() && !fast_range_filters.is_empty() {
                 let inner: Box<dyn Query> = Box::new(ConstScoreQuery::new(Box::new(AllQuery), 0.0));
                 let fq: Box<dyn Query> = Box::new(FastFilterQuery::new(inner, fast_range_filters));
                 return Ok(apply_boost(fq, *boost));
             }
 
-            if must.is_empty()
-                && filter.is_empty()
-                && should.is_empty()
-                && !must_not.is_empty()
-            {
+            if !has_positive_must && effective_min_should == 0 {
                 clauses.push((
                     Occur::Must,
                     Box::new(ConstScoreQuery::new(Box::new(AllQuery), 0.0)),
@@ -1267,12 +1275,13 @@ pub fn build_tantivy_query(
         QueryNode::Nested { query } => build_tantivy_query(query, runtime),
 
         QueryNode::Exists { field } => {
-            // Allow `exists` on mapped fields, ancestor object prefixes, or system index fields.
-            let is_known_prefix = runtime
-                .mapping
-                .fields
-                .keys()
-                .any(|k| k == field || k.starts_with(&format!("{field}.")));
+            // Allow `exists` on mapped fields, dense_vector fields, ancestor object prefixes, or system index fields.
+            let is_known_prefix = runtime.mapping.vector_fields.contains_key(field)
+                || runtime
+                    .mapping
+                    .fields
+                    .keys()
+                    .any(|k| k == field || k.starts_with(&format!("{field}.")));
             if !is_known_prefix
                 && !runtime.is_system_index()
                 && !runtime.mapping.is_under_flexible_prefix(field)
@@ -1343,30 +1352,483 @@ fn tokenize_text(
     Ok(tokens)
 }
 
-fn expand_query_fields(runtime: &IndexRuntime, specs: &[String]) -> Vec<(String, FieldType)> {
+#[inline]
+pub(crate) fn lowercase_text(s: &str) -> String {
+    if s.is_ascii() {
+        crate::simd::to_ascii_lowercase(s)
+    } else {
+        s.to_lowercase()
+    }
+}
+
+/// Lowers an Elasticsearch `query_string` / `simple_query_string` expression into standard
+/// `QueryNode`s using a recursive-descent boolean parser (supporting `OR`, `AND`, `NOT`, `-`/`+`,
+/// parenthesized groups `(...)`, `field:(...)`, quoted phrases `"..."`, and `field:value`/`wild*`)
+/// so committed Tantivy execution and write-buffer evaluation share identical semantics.
+pub(crate) fn lower_query_string_expr(
+    query: &str,
+    fields: &[String],
+    operator: MatchOperator,
+    boost: Option<f32>,
+    runtime: &IndexRuntime,
+) -> QueryNode {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed == "*:*" {
+        return QueryNode::MatchAll { boost };
+    }
+
+    let tokens = tokenize_qs(trimmed);
+    if tokens.is_empty() {
+        return QueryNode::MatchAll { boost };
+    }
+
+    let mut parser = QsParser {
+        tokens: &tokens,
+        pos: 0,
+        fields,
+        operator,
+        runtime,
+    };
+    match parser.parse_or(None, 0) {
+        Some(node) => apply_node_boost(node, boost),
+        None => QueryNode::MatchNone,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QsToken {
+    LParen,
+    RParen,
+    And,
+    Or,
+    Not,
+    FieldGroup(String),
+    Word(String),
+}
+
+fn push_qs_word(out: &mut Vec<QsToken>, cur: &mut String) {
+    if cur.is_empty() {
+        return;
+    }
+    let w = std::mem::take(cur);
+    match w.as_str() {
+        "AND" | "&&" => out.push(QsToken::And),
+        "OR" | "||" => out.push(QsToken::Or),
+        "NOT" => out.push(QsToken::Not),
+        _ => out.push(QsToken::Word(w)),
+    }
+}
+
+fn tokenize_qs(input: &str) -> Vec<QsToken> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        cur.push(chars.next().unwrap());
+                        continue;
+                    }
+                }
+            }
+            if ch == '"' {
+                in_quotes = false;
+            }
+            cur.push(ch);
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                cur.push(ch);
+            }
+            '(' => {
+                if let Some(field) = cur.strip_suffix(':') {
+                    let f = field.trim();
+                    if !f.is_empty() {
+                        out.push(QsToken::FieldGroup(f.to_string()));
+                        cur.clear();
+                    } else {
+                        push_qs_word(&mut out, &mut cur);
+                    }
+                } else {
+                    push_qs_word(&mut out, &mut cur);
+                }
+                out.push(QsToken::LParen);
+            }
+            ')' => {
+                push_qs_word(&mut out, &mut cur);
+                out.push(QsToken::RParen);
+            }
+            c if c.is_whitespace() => {
+                push_qs_word(&mut out, &mut cur);
+            }
+            _ => cur.push(ch),
+        }
+    }
+    push_qs_word(&mut out, &mut cur);
+    out
+}
+
+struct QsParser<'a> {
+    tokens: &'a [QsToken],
+    pos: usize,
+    fields: &'a [String],
+    operator: MatchOperator,
+    runtime: &'a IndexRuntime,
+}
+
+impl<'a> QsParser<'a> {
+    fn peek(&self) -> Option<&'a QsToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<&'a QsToken> {
+        let tok = self.tokens.get(self.pos)?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn is_implicit_and_prefix(&self) -> bool {
+        match self.peek() {
+            Some(QsToken::Not) => true,
+            Some(QsToken::Word(w)) => {
+                (w.starts_with('-') || w.starts_with('+')) && w.len() > 1
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_or(&mut self, default_field: Option<&str>, depth: usize) -> Option<QueryNode> {
+        let mut branches = Vec::new();
+        while let Some(tok) = self.peek() {
+            if matches!(tok, QsToken::RParen) {
+                break;
+            }
+            if matches!(tok, QsToken::Or | QsToken::And) {
+                self.next();
+                continue;
+            }
+            if let Some(node) = self.parse_and(default_field, depth) {
+                branches.push(node);
+            } else {
+                break;
+            }
+            if matches!(self.peek(), Some(QsToken::Or)) {
+                self.next();
+            }
+        }
+        match branches.len() {
+            0 => None,
+            1 => branches.pop(),
+            _ => Some(QueryNode::Bool {
+                must: Vec::new(),
+                filter: Vec::new(),
+                should: branches,
+                must_not: Vec::new(),
+                minimum_should_match: Some(1),
+                boost: None,
+            }),
+        }
+    }
+
+    fn parse_and(&mut self, default_field: Option<&str>, depth: usize) -> Option<QueryNode> {
+        let mut must = Vec::new();
+        let mut must_not = Vec::new();
+
+        let (neg0, node0) = self.parse_factor(default_field, depth)?;
+        if neg0 {
+            must_not.push(node0);
+        } else {
+            must.push(node0);
+        }
+
+        loop {
+            match self.peek() {
+                None | Some(QsToken::RParen) | Some(QsToken::Or) => break,
+                Some(QsToken::And) => {
+                    self.next();
+                    if let Some((neg, node)) = self.parse_factor(default_field, depth) {
+                        if neg {
+                            must_not.push(node);
+                        } else {
+                            must.push(node);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                _ if self.operator == MatchOperator::And || self.is_implicit_and_prefix() => {
+                    if let Some((neg, node)) = self.parse_factor(default_field, depth) {
+                        if neg {
+                            must_not.push(node);
+                        } else {
+                            must.push(node);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        if must.len() == 1 && must_not.is_empty() {
+            must.pop()
+        } else {
+            Some(QueryNode::Bool {
+                must,
+                filter: Vec::new(),
+                should: Vec::new(),
+                must_not,
+                minimum_should_match: None,
+                boost: None,
+            })
+        }
+    }
+
+    fn parse_factor(
+        &mut self,
+        default_field: Option<&str>,
+        depth: usize,
+    ) -> Option<(bool, QueryNode)> {
+        let mut neg = false;
+        while matches!(self.peek(), Some(QsToken::Not)) {
+            self.next();
+            neg = !neg;
+        }
+        match self.peek()? {
+            QsToken::And | QsToken::Or | QsToken::RParen => None,
+            QsToken::FieldGroup(field_name) => {
+                let f = field_name.as_str();
+                self.next();
+                if matches!(self.peek(), Some(QsToken::LParen)) {
+                    self.next();
+                }
+                if depth >= 32 {
+                    return None;
+                }
+                let inner = self.parse_or(Some(f), depth + 1);
+                if matches!(self.peek(), Some(QsToken::RParen)) {
+                    self.next();
+                }
+                inner.map(|n| (neg, n))
+            }
+            QsToken::LParen => {
+                self.next();
+                if depth >= 32 {
+                    return None;
+                }
+                let inner = self.parse_or(default_field, depth + 1);
+                if matches!(self.peek(), Some(QsToken::RParen)) {
+                    self.next();
+                }
+                inner.map(|n| (neg, n))
+            }
+            QsToken::Word(w) => {
+                let raw = w.as_str();
+                self.next();
+                let (word_neg, body) = if let Some(rest) = raw.strip_prefix('-') {
+                    if !rest.is_empty() {
+                        (true, rest)
+                    } else {
+                        (false, raw)
+                    }
+                } else if let Some(rest) = raw.strip_prefix('+') {
+                    if !rest.is_empty() {
+                        (false, rest)
+                    } else {
+                        (false, raw)
+                    }
+                } else {
+                    (false, raw)
+                };
+                let atom = lower_qs_atom(body, default_field, self.fields, self.operator, self.runtime);
+                Some((neg ^ word_neg, atom))
+            }
+            QsToken::Not => unreachable!(),
+        }
+    }
+}
+
+fn lower_qs_atom(
+    atom: &str,
+    default_field: Option<&str>,
+    fields: &[String],
+    operator: MatchOperator,
+    runtime: &IndexRuntime,
+) -> QueryNode {
+    if let Some((f_part, v_part)) = atom.split_once(':') {
+        let f_clean = f_part.trim();
+        let raw_v = v_part.trim();
+        let is_quoted = raw_v.len() >= 2 && raw_v.starts_with('"') && raw_v.ends_with('"');
+        let v_clean = if is_quoted {
+            &raw_v[1..raw_v.len() - 1]
+        } else {
+            raw_v
+        };
+        if !f_clean.is_empty()
+            && !f_clean.contains(' ')
+            && (f_clean == "_id"
+                || runtime.mapping.field_type(f_clean).is_some()
+                || runtime.mapping.vector_fields.contains_key(f_clean))
+        {
+            return build_qs_field_node(f_clean, v_clean, is_quoted, operator);
+        }
+    }
+
+    let is_quoted = atom.len() >= 2 && atom.starts_with('"') && atom.ends_with('"');
+    let unquoted = if is_quoted {
+        &atom[1..atom.len() - 1]
+    } else {
+        atom
+    };
+
+    if let Some(df) = default_field {
+        if df == "_id"
+            || runtime.mapping.field_type(df).is_some()
+            || runtime.mapping.vector_fields.contains_key(df)
+        {
+            return build_qs_field_node(df, unquoted, is_quoted, operator);
+        }
+    }
+
+    if is_quoted {
+        let target_fields = expand_query_fields_best_effort(runtime, fields);
+        if target_fields.len() == 1 {
+            return QueryNode::MatchPhrase {
+                field: target_fields[0].0.clone(),
+                query: unquoted.to_string(),
+                boost: target_fields[0].2,
+            };
+        }
+        let should = target_fields
+            .into_iter()
+            .map(|(fname, _, fboost)| QueryNode::MatchPhrase {
+                field: fname,
+                query: unquoted.to_string(),
+                boost: fboost,
+            })
+            .collect();
+        return QueryNode::Bool {
+            must: Vec::new(),
+            filter: Vec::new(),
+            should,
+            must_not: Vec::new(),
+            minimum_should_match: Some(1),
+            boost: None,
+        };
+    }
+
+    QueryNode::MultiMatch {
+        query: atom.to_string(),
+        fields: fields.to_vec(),
+        operator,
+        boost: None,
+    }
+}
+
+fn build_qs_field_node(
+    field: &str,
+    v_clean: &str,
+    is_quoted: bool,
+    operator: MatchOperator,
+) -> QueryNode {
+    if !is_quoted && v_clean == "*" {
+        return QueryNode::Exists {
+            field: field.to_string(),
+        };
+    }
+    if !is_quoted && (v_clean.contains('*') || v_clean.contains('?')) {
+        return QueryNode::Wildcard {
+            field: field.to_string(),
+            value: v_clean.to_string(),
+            boost: None,
+        };
+    }
+    if is_quoted {
+        return QueryNode::MatchPhrase {
+            field: field.to_string(),
+            query: v_clean.to_string(),
+            boost: None,
+        };
+    }
+    QueryNode::Match {
+        field: field.to_string(),
+        query: Value::String(v_clean.to_string()),
+        operator,
+        boost: None,
+    }
+}
+
+fn apply_node_boost(mut node: QueryNode, boost: Option<f32>) -> QueryNode {
+    let Some(b) = boost else {
+        return node;
+    };
+    match &mut node {
+        QueryNode::MatchAll { boost: nb }
+        | QueryNode::Match { boost: nb, .. }
+        | QueryNode::MatchPhrase { boost: nb, .. }
+        | QueryNode::MatchPhrasePrefix { boost: nb, .. }
+        | QueryNode::MultiMatch { boost: nb, .. }
+        | QueryNode::Term { boost: nb, .. }
+        | QueryNode::Terms { boost: nb, .. }
+        | QueryNode::Ids { boost: nb, .. }
+        | QueryNode::Prefix { boost: nb, .. }
+        | QueryNode::Wildcard { boost: nb, .. }
+        | QueryNode::QueryString { boost: nb, .. }
+        | QueryNode::Range { boost: nb, .. }
+        | QueryNode::Bool { boost: nb, .. } => {
+            *nb = Some(nb.map_or(b, |old| old * b));
+        }
+        QueryNode::MatchNone | QueryNode::Nested { .. } | QueryNode::Exists { .. } => {}
+    }
+    node
+}
+
+pub(crate) fn expand_query_fields_best_effort(
+    runtime: &IndexRuntime,
+    specs: &[String],
+) -> Vec<(String, FieldType, Option<f32>)> {
     if specs.is_empty() || specs.iter().any(|s| s == "*") {
         return runtime
             .mapping
             .fields
             .iter()
             .filter(|(_, ft)| matches!(ft, FieldType::Text | FieldType::Keyword))
-            .map(|(k, ft)| (k.clone(), *ft))
+            .map(|(k, ft)| (k.clone(), *ft, None))
             .collect();
     }
     let mut out = Vec::new();
     for raw in specs {
-        let name = raw.split('^').next().unwrap_or(raw);
+        let (name, boost) = parse_field_boost(raw);
         if name.contains('*') || name.contains('?') {
             for (k, ft) in &runtime.mapping.fields {
                 if crate::engine::wildcard_match(name, k) {
-                    out.push((k.clone(), *ft));
+                    out.push((k.clone(), *ft, boost));
                 }
             }
         } else if let Some(ft) = runtime.mapping.field_type(name) {
-            out.push((name.to_string(), ft));
+            out.push((name.to_string(), ft, boost));
         }
     }
     out
+}
+
+pub(crate) fn parse_field_boost(spec: &str) -> (&str, Option<f32>) {
+    if let Some((name, boost_str)) = spec.split_once('^') {
+        let b = boost_str
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        (name, b)
+    } else {
+        (spec, None)
+    }
 }
 
 fn scalar_to_string(v: &Value) -> EngineResult<String> {
@@ -2154,31 +2616,57 @@ fn canonical_filter_key(filters: &[QueryNode]) -> Option<String> {
 
 fn value_contains_now(v: &Value) -> bool {
     match v {
-        Value::String(s) => s.trim().starts_with("now"),
+        Value::String(s) => {
+            let t = s.trim();
+            t.len() >= 3 && t.as_bytes()[..3].eq_ignore_ascii_case(b"now")
+        }
         _ => false,
     }
+}
+
+#[inline]
+fn write_len_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    let _ = write!(out, "{}:{}", s.len(), s);
 }
 
 fn write_canonical_node(node: &QueryNode, out: &mut String) -> Option<()> {
     use std::fmt::Write;
     match node {
-        QueryNode::MatchAll { .. } => out.push_str("all"),
-        QueryNode::MatchNone => out.push_str("none"),
+        QueryNode::MatchAll { .. } => out.push_str("all;"),
+        QueryNode::MatchNone => out.push_str("none;"),
         QueryNode::Term { field, value, .. } => {
-            let _ = write!(out, "term({field}={value})");
+            if value_contains_now(value) {
+                return None;
+            }
+            out.push_str("term(");
+            write_len_str(out, field);
+            out.push('=');
+            let vs = value.to_string();
+            write_len_str(out, &vs);
+            out.push_str(");");
         }
         QueryNode::Terms { field, values, .. } => {
-            let _ = write!(out, "terms({field}=[");
-            for (i, v) in values.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+            out.push_str("terms(");
+            write_len_str(out, field);
+            out.push_str("=[");
+            for v in values {
+                if value_contains_now(v) {
+                    return None;
                 }
-                let _ = write!(out, "{v}");
+                let vs = v.to_string();
+                write_len_str(out, &vs);
+                out.push(',');
             }
-            out.push_str("])");
+            out.push_str("]);");
         }
         QueryNode::Ids { values, .. } => {
-            let _ = write!(out, "ids({values:?})");
+            out.push_str("ids([");
+            for v in values {
+                write_len_str(out, v);
+                out.push(',');
+            }
+            out.push_str("]);");
         }
         QueryNode::Range {
             field,
@@ -2193,16 +2681,37 @@ fn write_canonical_node(node: &QueryNode, out: &mut String) -> Option<()> {
                     return None;
                 }
             }
-            let _ = write!(out, "range({field}:gt={gt:?},gte={gte:?},lt={lt:?},lte={lte:?})");
+            out.push_str("range(");
+            write_len_str(out, field);
+            for (tag, b) in [("gt", gt), ("gte", gte), ("lt", lt), ("lte", lte)] {
+                let _ = write!(out, ",{tag}=");
+                if let Some(v) = b {
+                    let vs = v.to_string();
+                    write_len_str(out, &vs);
+                } else {
+                    out.push('-');
+                }
+            }
+            out.push_str(");");
         }
         QueryNode::Exists { field } => {
-            let _ = write!(out, "exists({field})");
+            out.push_str("exists(");
+            write_len_str(out, field);
+            out.push_str(");");
         }
         QueryNode::Prefix { field, value, .. } => {
-            let _ = write!(out, "prefix({field}={value})");
+            out.push_str("prefix(");
+            write_len_str(out, field);
+            out.push('=');
+            write_len_str(out, value);
+            out.push_str(");");
         }
         QueryNode::Wildcard { field, value, .. } => {
-            let _ = write!(out, "wildcard({field}={value})");
+            out.push_str("wildcard(");
+            write_len_str(out, field);
+            out.push('=');
+            write_len_str(out, value);
+            out.push_str(");");
         }
         QueryNode::Match {
             field,
@@ -2210,10 +2719,29 @@ fn write_canonical_node(node: &QueryNode, out: &mut String) -> Option<()> {
             operator,
             ..
         } => {
-            let _ = write!(out, "match({field}={query},{operator:?})");
+            if value_contains_now(query) {
+                return None;
+            }
+            out.push_str("match(");
+            write_len_str(out, field);
+            out.push('=');
+            let qs = query.to_string();
+            write_len_str(out, &qs);
+            let _ = write!(out, ",{operator:?});");
         }
         QueryNode::MatchPhrase { field, query, .. } => {
-            let _ = write!(out, "phrase({field}={query})");
+            out.push_str("phrase(");
+            write_len_str(out, field);
+            out.push('=');
+            write_len_str(out, query);
+            out.push_str(");");
+        }
+        QueryNode::MatchPhrasePrefix { field, query, .. } => {
+            out.push_str("phrase_prefix(");
+            write_len_str(out, field);
+            out.push('=');
+            write_len_str(out, query);
+            out.push_str(");");
         }
         QueryNode::Bool {
             must,
@@ -2226,29 +2754,25 @@ fn write_canonical_node(node: &QueryNode, out: &mut String) -> Option<()> {
             out.push_str("bool(m=[");
             for c in must {
                 write_canonical_node(c, out)?;
-                out.push(';');
             }
             out.push_str("],f=[");
             for c in filter {
                 write_canonical_node(c, out)?;
-                out.push(';');
             }
             out.push_str("],s=[");
             for c in should {
                 write_canonical_node(c, out)?;
-                out.push(';');
             }
             out.push_str("],n=[");
             for c in must_not {
                 write_canonical_node(c, out)?;
-                out.push(';');
             }
-            let _ = write!(out, "],msm={minimum_should_match:?})");
+            let _ = write!(out, "],msm={minimum_should_match:?});");
         }
         QueryNode::Nested { query } => {
             out.push_str("nested(");
             write_canonical_node(query, out)?;
-            out.push(')');
+            out.push_str(");");
         }
         QueryNode::MultiMatch { .. } | QueryNode::QueryString { .. } => return None,
     }

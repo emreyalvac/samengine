@@ -208,6 +208,16 @@ pub fn update_doc_with_id(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    // Avoid freezing a pending index's schema when `doc_as_upsert` is false and the index has no docs.
+    if !doc_as_upsert {
+        let managed = req.engine.get_write_index(index)?;
+        if managed.runtime_if_ready()?.is_none() {
+            return Err(EngineError::DocumentMissing(format!(
+                "[{id}]: document missing"
+            )));
+        }
+    }
+
     let runtime = req.engine.get_or_init_runtime(index, patch_doc)?;
     let concrete_name = runtime.name.clone();
     let (existed, meta, merged_source) = runtime.partial_update_doc(
@@ -235,17 +245,25 @@ pub fn update_doc_with_id(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
         "_primary_term": meta.primary_term
     });
 
-    let wants_source = params
-        ._source
-        .as_deref()
-        .map(|s| s != "false")
-        .unwrap_or(false)
-        || params._source_includes.is_some()
-        || params._source_excludes.is_some()
-        || obj.get("_source").is_some_and(|v| v != &Value::Bool(false))
-        || obj.contains_key("_source_includes");
+    let body_source = obj.get("_source");
+    let body_source_false = body_source == Some(&Value::Bool(false));
+    let query_source_false = params._source.as_deref() == Some("false");
+    let wants_source = !body_source_false
+        && !query_source_false
+        && (params._source.is_some()
+            || params._source_includes.is_some()
+            || params._source_excludes.is_some()
+            || body_source.is_some()
+            || obj.contains_key("_source_includes")
+            || obj.contains_key("_source_excludes"));
 
     if wants_source {
+        let filtered_source = if runtime.is_system_index() {
+            merged_source
+        } else {
+            let filter = build_update_source_filter(&params, obj)?;
+            filter.apply(merged_source).unwrap_or_else(|| json!({}))
+        };
         if let Some(m) = resp.as_object_mut() {
             m.insert(
                 "get".to_string(),
@@ -253,7 +271,7 @@ pub fn update_doc_with_id(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
                     "_seq_no": meta.seq_no,
                     "_primary_term": meta.primary_term,
                     "found": true,
-                    "_source": merged_source
+                    "_source": filtered_source
                 }),
             );
         }
@@ -262,27 +280,152 @@ pub fn update_doc_with_id(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     Ok(req.json_status(status, &resp))
 }
 
+fn push_string_or_array(target: &mut Vec<String>, val: &Value) {
+    match val {
+        Value::String(s) => {
+            target.extend(
+                s.split(',')
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.to_string()),
+            );
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        target.push(s.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_update_source_filter(
+    params: &WriteQueryParams,
+    body_obj: &serde_json::Map<String, Value>,
+) -> EngineResult<crate::dsl::SourceFilter> {
+    let base = build_source_filter_from_params(
+        params._source.as_deref(),
+        params._source_includes.as_deref(),
+        params._source_excludes.as_deref(),
+    );
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    match base {
+        crate::dsl::SourceFilter::None => return Ok(crate::dsl::SourceFilter::None),
+        crate::dsl::SourceFilter::All => {}
+        crate::dsl::SourceFilter::Filtered {
+            includes: inc,
+            excludes: exc,
+        } => {
+            includes.extend(inc);
+            excludes.extend(exc);
+        }
+    }
+    if let Some(bs) = body_obj.get("_source") {
+        match crate::dsl::SourceFilter::parse(Some(bs))? {
+            crate::dsl::SourceFilter::None => return Ok(crate::dsl::SourceFilter::None),
+            crate::dsl::SourceFilter::All => {}
+            crate::dsl::SourceFilter::Filtered {
+                includes: inc,
+                excludes: exc,
+            } => {
+                includes.extend(inc);
+                excludes.extend(exc);
+            }
+        }
+    }
+    if let Some(bi) = body_obj.get("_source_includes") {
+        push_string_or_array(&mut includes, bi);
+    }
+    if let Some(be) = body_obj.get("_source_excludes") {
+        push_string_or_array(&mut excludes, be);
+    }
+    if includes.is_empty() && excludes.is_empty() {
+        Ok(crate::dsl::SourceFilter::All)
+    } else {
+        Ok(crate::dsl::SourceFilter::Filtered { includes, excludes })
+    }
+}
+
+fn build_source_filter_from_params(
+    source_param: Option<&str>,
+    includes_param: Option<&str>,
+    excludes_param: Option<&str>,
+) -> crate::dsl::SourceFilter {
+    if source_param == Some("false") {
+        return crate::dsl::SourceFilter::None;
+    }
+    let mut includes: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    if let Some(sp) = source_param {
+        if sp != "true" && !sp.is_empty() {
+            includes.extend(
+                sp.split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+            );
+        }
+    }
+    if let Some(inc) = includes_param {
+        includes.extend(
+            inc.split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        );
+    }
+    if let Some(exc) = excludes_param {
+        excludes.extend(
+            exc.split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        );
+    }
+    if includes.is_empty() && excludes.is_empty() {
+        crate::dsl::SourceFilter::All
+    } else {
+        crate::dsl::SourceFilter::Filtered { includes, excludes }
+    }
+}
+
 /// `GET /{index}/_doc/{id}`
 pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
     let id = req.param("id").unwrap_or_default();
-    let managed = req.engine.get_index(index)?;
-    let concrete_name = &managed.name;
+    let candidates = req.engine.get_indices_for_lookup(index)?;
+    let params = WriteQueryParams::from_req(req);
+    let source_filter = build_source_filter_from_params(
+        params._source.as_deref(),
+        params._source_includes.as_deref(),
+        params._source_excludes.as_deref(),
+    );
+    let has_source_filter = !matches!(source_filter, crate::dsl::SourceFilter::All);
 
-    // Fast path for compact responses (`?pretty=false`): splice raw stored `_source` JSON
-    // directly into the response buffer without parsing or re-serializing `serde_json::Value`.
-    if !req.pretty {
-        let found = match managed.runtime_if_ready()? {
-            Some(rt) => rt.get_doc_raw_with_meta(id)?,
-            None => None,
-        };
+    // Fast path for compact responses (`?pretty=false`) without `_source` projection:
+    // splice raw stored `_source` JSON directly without parsing into `serde_json::Value`.
+    if !req.pretty && !has_source_filter {
+        let mut hit: Option<(String, Option<String>, crate::engine::DocMeta)> = None;
+        for managed in &candidates {
+            if let Some(rt) = managed.runtime_if_ready()? {
+                if let Some((raw_opt, meta)) = rt.get_doc_raw_with_meta(id)? {
+                    hit = Some((managed.name.clone(), raw_opt, meta));
+                    break;
+                }
+            }
+        }
         let mut ibuf = itoa::Buffer::new();
-        match found {
-            Some((raw_opt, meta)) => {
+        match hit {
+            Some((concrete_name, raw_opt, meta)) => {
                 let extra = raw_opt.as_ref().map_or(0, |s| s.len() + 12);
                 let mut out = Vec::with_capacity(140 + concrete_name.len() + id.len() + extra);
                 out.extend_from_slice(b"{\"_index\":");
-                crate::dsl::write_json_str(&mut out, concrete_name);
+                crate::dsl::write_json_str(&mut out, &concrete_name);
                 out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
                 crate::dsl::write_json_str(&mut out, id);
                 out.extend_from_slice(b",\"_version\":");
@@ -300,6 +443,7 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
                 return Ok(ApiResponse::raw_json(StatusCode::OK, out));
             }
             None => {
+                let concrete_name = &candidates[0].name;
                 let mut out = Vec::with_capacity(96 + concrete_name.len() + id.len());
                 out.extend_from_slice(b"{\"_index\":");
                 crate::dsl::write_json_str(&mut out, concrete_name);
@@ -311,16 +455,22 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
         }
     }
 
-    let found = match managed.runtime_if_ready()? {
-        Some(rt) => rt.get_doc_with_meta(id)?,
-        None => None,
-    };
+    let mut hit: Option<(String, Option<Value>, crate::engine::DocMeta)> = None;
+    for managed in &candidates {
+        if let Some(rt) = managed.runtime_if_ready()? {
+            if let Some((src_opt, meta)) = rt.get_doc_with_meta(id)? {
+                let filtered = src_opt.and_then(|s| source_filter.apply(s));
+                hit = Some((managed.name.clone(), filtered, meta));
+                break;
+            }
+        }
+    }
 
-    match found {
-        Some((src_opt, meta)) => Ok(req.json_status(
+    match hit {
+        Some((concrete_name, src_opt, meta)) => Ok(req.json_status(
             StatusCode::OK,
             &GetDocResponse {
-                _index: concrete_name.clone(),
+                _index: concrete_name,
                 _type: "_doc".to_string(),
                 _id: id.to_string(),
                 _version: Some(meta.version),
@@ -333,7 +483,7 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
         None => Ok(req.json_status(
             StatusCode::NOT_FOUND,
             &GetDocResponse {
-                _index: concrete_name.clone(),
+                _index: candidates[0].name.clone(),
                 _type: "_doc".to_string(),
                 _id: id.to_string(),
                 _version: None,
@@ -350,29 +500,43 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 pub fn head_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
     let id = req.param("id").unwrap_or_default();
-    let Ok(managed) = req.engine.get_index(index) else {
+    let Ok(candidates) = req.engine.get_indices_for_lookup(index) else {
         return Ok(ApiResponse::empty(StatusCode::NOT_FOUND));
     };
-    let status = match managed.runtime_if_ready() {
-        Ok(Some(rt)) if rt.doc_exists(id).unwrap_or(false) => StatusCode::OK,
-        _ => StatusCode::NOT_FOUND,
-    };
-    Ok(ApiResponse::empty(status))
+    let exists = candidates.iter().any(|managed| {
+        managed
+            .runtime_if_ready()
+            .ok()
+            .flatten()
+            .is_some_and(|rt| rt.doc_exists(id).unwrap_or(false))
+    });
+    Ok(ApiResponse::empty(if exists {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }))
 }
 
 /// `GET /{index}/_doc/{id}/_source`
 pub fn get_doc_source_only(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
     let id = req.param("id").unwrap_or_default();
-    let managed = req.engine.get_index(index)?;
-    let found = match managed.runtime_if_ready()? {
-        Some(rt) => rt.get_doc_source(id)?,
-        None => None,
-    };
-    match found {
-        Some(src) => Ok(req.json_ok(&src)),
-        None => Err(EngineError::DocumentMissing(format!("[{id}]: document missing"))),
+    let candidates = req.engine.get_indices_for_lookup(index)?;
+    let params = WriteQueryParams::from_req(req);
+    let source_filter = build_source_filter_from_params(
+        params._source.as_deref(),
+        params._source_includes.as_deref(),
+        params._source_excludes.as_deref(),
+    );
+    for managed in &candidates {
+        if let Some(rt) = managed.runtime_if_ready()? {
+            if let Some(src) = rt.get_doc_source(id)? {
+                let filtered = source_filter.apply(src).unwrap_or_else(|| json!({}));
+                return Ok(req.json_ok(&filtered));
+            }
+        }
     }
+    Err(EngineError::DocumentMissing(format!("[{id}]: document missing")))
 }
 
 /// `DELETE /{index}/_doc/{id}`
@@ -474,17 +638,27 @@ pub fn force_merge_all(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     }))
 }
 
+fn parse_bulk_refresh(req: &ApiRequest<'_>) -> EngineResult<bool> {
+    match req.query_param("refresh").as_deref() {
+        None | Some("true") | Some("wait_for") | Some("") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(EngineError::IllegalArgument(format!(
+            "invalid refresh parameter [{other}]; expected true, false, or wait_for"
+        ))),
+    }
+}
+
 /// `POST /{index}/_bulk`
 pub fn bulk_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
-    let commit = req.query_param("refresh").as_deref() != Some("false");
+    let commit = parse_bulk_refresh(req)?;
     let resp = execute_bulk(req.engine, Some(index), req.body, commit)?;
     Ok(req.json_ok(&resp))
 }
 
 /// `POST /_bulk`
 pub fn bulk_global(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
-    let commit = req.query_param("refresh").as_deref() != Some("false");
+    let commit = parse_bulk_refresh(req)?;
     let resp = execute_bulk(req.engine, None, req.body, commit)?;
     Ok(req.json_ok(&resp))
 }
@@ -495,8 +669,146 @@ pub fn search_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     execute_cached_search_response(req, index)
 }
 
+fn serialize_search_response(
+    resp: &crate::models::SearchResponse,
+    pretty: bool,
+    total_as_int: bool,
+) -> EngineResult<Vec<u8>> {
+    let mut out = if total_as_int {
+        let mut json_val =
+            serde_json::to_value(resp).map_err(|e| EngineError::Internal(e.to_string()))?;
+        convert_total_hits_to_int(&mut json_val);
+        if pretty {
+            serde_json::to_vec_pretty(&json_val)
+        } else {
+            serde_json::to_vec(&json_val)
+        }
+    } else if pretty {
+        serde_json::to_vec_pretty(resp)
+    } else {
+        serde_json::to_vec(resp)
+    }
+    .map_err(|e| EngineError::Internal(e.to_string()))?;
+    if pretty {
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+/// Builds a synthetic search JSON body from Elasticsearch URI search query params
+/// (`?q=...&from=...&size=...&sort=...&_source=...`) when the HTTP body is empty.
+fn uri_search_body_if_present(req: &ApiRequest<'_>) -> EngineResult<Option<Value>> {
+    let q_param = req.query_param("q");
+    let from_param = req.query_param("from");
+    let size_param = req.query_param("size");
+    let sort_param = req.query_param("sort");
+    let source_param = req.query_param("_source");
+    let source_inc = req.query_param("_source_includes");
+    let source_exc = req.query_param("_source_excludes");
+    let df_param = req.query_param("df");
+
+    if q_param.is_none()
+        && from_param.is_none()
+        && size_param.is_none()
+        && sort_param.is_none()
+        && source_param.is_none()
+        && source_inc.is_none()
+        && source_exc.is_none()
+    {
+        return Ok(None);
+    }
+
+    let mut obj = serde_json::Map::new();
+    if let Some(q) = q_param {
+        let mut qs = serde_json::Map::new();
+        qs.insert("query".to_string(), Value::String(q));
+        if let Some(df) = df_param {
+            qs.insert("default_field".to_string(), Value::String(df));
+        }
+        obj.insert("query".to_string(), json!({ "query_string": Value::Object(qs) }));
+    }
+    if let Some(f) = from_param {
+        let n = f.parse::<u64>().map_err(|_| {
+            EngineError::QueryParsing(format!("invalid [from] query parameter [{f}]"))
+        })?;
+        obj.insert("from".to_string(), json!(n));
+    }
+    if let Some(s) = size_param {
+        let n = s.parse::<u64>().map_err(|_| {
+            EngineError::QueryParsing(format!("invalid [size] query parameter [{s}]"))
+        })?;
+        obj.insert("size".to_string(), json!(n));
+    }
+    if let Some(sort_s) = sort_param {
+        let clauses: Vec<Value> = sort_s
+            .split(',')
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                if let Some((field, dir)) = part.split_once(':') {
+                    json!({ field: dir })
+                } else {
+                    Value::String(part.to_string())
+                }
+            })
+            .collect();
+        if !clauses.is_empty() {
+            obj.insert("sort".to_string(), Value::Array(clauses));
+        }
+    }
+    if source_param.as_deref() == Some("false") {
+        obj.insert("_source".to_string(), Value::Bool(false));
+    } else if source_inc.is_some() || source_exc.is_some() {
+        let mut inc_list: Vec<Value> = Vec::new();
+        if let Some(sp) = source_param {
+            if sp != "true" && !sp.is_empty() {
+                inc_list.extend(
+                    sp.split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_string())),
+                );
+            }
+        }
+        if let Some(inc) = source_inc {
+            inc_list.extend(
+                inc.split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_string())),
+            );
+        }
+        let mut sf = serde_json::Map::new();
+        if !inc_list.is_empty() {
+            sf.insert("includes".to_string(), Value::Array(inc_list));
+        }
+        if let Some(exc) = source_exc {
+            let list: Vec<Value> = exc
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .collect();
+            sf.insert("excludes".to_string(), Value::Array(list));
+        }
+        obj.insert("_source".to_string(), Value::Object(sf));
+    } else if let Some(sp) = source_param {
+        if sp != "true" {
+            let list: Vec<Value> = sp
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .collect();
+            obj.insert("_source".to_string(), Value::Array(list));
+        }
+    }
+
+    Ok(Some(Value::Object(obj)))
+}
+
 /// Unified search executor with:
-/// 1. Segment-generation-aware query cache (sub-millisecond hits on unchanged readers)
+/// 1. Segment-generation + UUID-aware query cache (with post-search TOCTOU verification)
 /// 2. Zero-`Value` direct JSON serialization (`execute_search_compact_json`) for single-index
 ///    compact searches (`?pretty=false`), splicing raw stored `_source` verbatim.
 pub fn execute_cached_search_response(
@@ -505,6 +817,20 @@ pub fn execute_cached_search_response(
 ) -> EngineResult<ApiResponse> {
     let total_as_int = req.query_param("rest_total_hits_as_int").as_deref() == Some("true");
     let flags: u8 = (u8::from(req.pretty)) | (u8::from(total_as_int) << 1);
+
+    let body_is_empty = req.body.is_empty() || simd::is_all_ascii_whitespace(req.body);
+    let uri_body_val = if body_is_empty {
+        uri_search_body_if_present(req)?
+    } else {
+        None
+    };
+    let uri_key_bytes: Option<Vec<u8>> = uri_body_val
+        .as_ref()
+        .and_then(|v| serde_json::to_vec(v).ok());
+    let cache_body_bytes: &[u8] = match &uri_key_bytes {
+        Some(v) => v.as_slice(),
+        None => req.body,
+    };
 
     let matched_indices = req.engine.resolve_indices(pattern)?;
     let mut runtimes = Vec::with_capacity(matched_indices.len());
@@ -516,14 +842,14 @@ pub fn execute_cached_search_response(
 
     let cache = &req.engine.query_cache;
     let any_dirty = runtimes.iter().any(|rt| rt.is_dirty());
-    let can_cache = !runtimes.is_empty() && !any_dirty && cache.is_cacheable(req.body);
+    let can_cache = !runtimes.is_empty() && !any_dirty && cache.is_cacheable(cache_body_bytes);
     let (generations, cache_hash) = if can_cache {
         let mut gens: Vec<(String, u64)> = Vec::with_capacity(runtimes.len());
         for rt in &runtimes {
-            gens.push((rt.name.clone(), rt.reader_generation()));
+            gens.push((rt.uuid.clone(), rt.reader_generation()));
         }
-        let h = QueryCache::compute_key_hash(pattern, &gens, req.body, flags);
-        if let Some(cached) = cache.get(h, pattern, &gens, req.body, flags) {
+        let h = QueryCache::compute_key_hash(pattern, &gens, cache_body_bytes, flags);
+        if let Some(cached) = cache.get(h, pattern, &gens, cache_body_bytes, flags) {
             return Ok(ApiResponse::raw_json(StatusCode::OK, (*cached).clone()));
         }
         (gens, Some(h))
@@ -531,9 +857,8 @@ pub fn execute_cached_search_response(
         (Vec::new(), None)
     };
 
-    let body_val: Option<Value> = if req.body.is_empty() || simd::is_all_ascii_whitespace(req.body)
-    {
-        None
+    let body_val: Option<Value> = if body_is_empty {
+        uri_body_val
     } else {
         Some(simd::parse_json_value(req.body)?)
     };
@@ -559,12 +884,14 @@ pub fn execute_cached_search_response(
             },
             aggregations: None,
         };
-        return Ok(req.json_ok(&empty));
+        let bytes = serialize_search_response(&empty, req.pretty, total_as_int)?;
+        return Ok(ApiResponse::raw_json(StatusCode::OK, bytes));
     }
 
     if runtimes.is_empty() {
         let resp = empty_search_response(&parsed_req)?;
-        return Ok(req.json_ok(&resp));
+        let bytes = serialize_search_response(&resp, req.pretty, total_as_int)?;
+        return Ok(ApiResponse::raw_json(StatusCode::OK, bytes));
     }
 
     // Fast path: single-index compact JSON directly into Vec<u8> (zero intermediate Value trees!)
@@ -572,43 +899,26 @@ pub fn execute_cached_search_response(
         execute_search_compact_json(&runtimes[0], &parsed_req, total_as_int)?
     } else {
         let resp = execute_multi_search(&runtimes, &parsed_req)?;
-        if total_as_int {
-            let mut json_val =
-                serde_json::to_value(resp).map_err(|e| EngineError::Internal(e.to_string()))?;
-            convert_total_hits_to_int(&mut json_val);
-            let mut out = if req.pretty {
-                serde_json::to_vec_pretty(&json_val)
-            } else {
-                serde_json::to_vec(&json_val)
-            }
-            .map_err(|e| EngineError::Internal(e.to_string()))?;
-            if req.pretty {
-                out.push(b'\n');
-            }
-            out
-        } else {
-            let mut out = if req.pretty {
-                serde_json::to_vec_pretty(&resp)
-            } else {
-                serde_json::to_vec(&resp)
-            }
-            .map_err(|e| EngineError::Internal(e.to_string()))?;
-            if req.pretty {
-                out.push(b'\n');
-            }
-            out
-        }
+        serialize_search_response(&resp, req.pretty, total_as_int)?
     };
 
+    // Post-search TOCTOU guard: only cache if every runtime remained clean at the exact
+    // same reader_generation we sampled before running the query.
     if let Some(h) = cache_hash {
-        cache.insert(
-            h,
-            pattern.to_string(),
-            generations,
-            req.body.to_vec(),
-            flags,
-            Arc::new(bytes.clone()),
-        );
+        let still_valid = runtimes
+            .iter()
+            .zip(&generations)
+            .all(|(rt, (_, expected_gen))| !rt.is_dirty() && rt.reader_generation() == *expected_gen);
+        if still_valid {
+            cache.insert(
+                h,
+                pattern.to_string(),
+                generations,
+                cache_body_bytes.to_vec(),
+                flags,
+                Arc::new(bytes.clone()),
+            );
+        }
     }
 
     Ok(ApiResponse::raw_json(StatusCode::OK, bytes))

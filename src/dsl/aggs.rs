@@ -209,7 +209,7 @@ fn validate_agg_map(aggs_val: &Value, runtime: &IndexRuntime) -> EngineResult<Ma
 
 /// Converts Elasticsearch calendar interval shorthands (`1M`, `1w`, `1y`, `day`, `hour`, etc.)
 /// into Tantivy's supported `fixed_interval` units (`ms`, `s`, `m`, `h`, `d`).
-fn normalize_date_interval(raw: &str) -> String {
+pub(crate) fn normalize_date_interval(raw: &str) -> String {
     match raw.trim() {
         "second" => "1s".to_string(),
         "minute" => "1m".to_string(),
@@ -238,4 +238,23 @@ fn normalize_date_interval(raw: &str) -> String {
             other.to_string()
         }
     }
+}
+
+/// Parses an Elasticsearch/Tantivy fixed date interval string into milliseconds.
+pub(crate) fn parse_date_interval_ms(raw: &str) -> Option<i64> {
+    let norm = normalize_date_interval(raw);
+    let s = norm.trim();
+    if let Some(n) = s.strip_suffix("ms") {
+        return n.parse::<i64>().ok().filter(|&v| v > 0);
+    }
+    let unit_pos = s.find(|c: char| !c.is_ascii_digit())?;
+    let amount: i64 = s[..unit_pos].parse().ok().filter(|&v| v > 0)?;
+    let unit_ms: i64 = match &s[unit_pos..] {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    amount.checked_mul(unit_ms)
 }
