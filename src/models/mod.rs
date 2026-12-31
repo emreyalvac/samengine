@@ -39,7 +39,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SourceMappingSpec {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -51,7 +51,7 @@ impl Default for SourceMappingSpec {
     }
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct MappingsSpec {
     #[serde(default)]
     pub dynamic: Option<Value>,

@@ -72,8 +72,8 @@ impl QueryCache {
         if !self.is_enabled() || body.len() > MAX_CACHED_BODY_BYTES {
             return false;
         }
-        // Fast scan for relative date math `"now"` (e.g. "now-15m")
-        !contains_subslice(body, b"\"now")
+        // Fast scan for relative date math `"now"` (allowing leading spaces or unicode escapes).
+        !contains_relative_now(body)
     }
 
     #[inline]
@@ -193,19 +193,104 @@ impl QueryCache {
     }
 }
 
+/// Detects JSON string values containing relative date math (`"now"`, `"now-15m"`, `"now/d"`,
+/// embedded `query_string` expressions like `"[now-1d TO now]"`, or `\u006e`/`\u004e` escapes)
+/// while avoiding false positives on JSON keys and unrelated words like `"nowhere"`.
 #[inline]
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    let first = needle[0];
+fn contains_relative_now(haystack: &[u8]) -> bool {
+    let len = haystack.len();
     let mut pos = 0;
-    while let Some(rel) = memchr::memchr(first, &haystack[pos..]) {
-        let idx = pos + rel;
-        if idx + needle.len() <= haystack.len() && &haystack[idx..idx + needle.len()] == needle {
+    while pos < len {
+        let Some(rel) = memchr::memchr(b'"', &haystack[pos..]) else {
+            break;
+        };
+        let str_start = pos + rel + 1;
+        // Find closing unescaped quote for this JSON string token.
+        let mut end = str_start;
+        while end < len {
+            if haystack[end] == b'\\' {
+                end = (end + 2).min(len);
+                continue;
+            }
+            if haystack[end] == b'"' {
+                break;
+            }
+            end += 1;
+        }
+        pos = (end + 1).min(len);
+
+        // Skip JSON object keys (`"key" : ...`).
+        let mut after = pos;
+        while after < len && matches!(haystack[after], b' ' | b'\t' | b'\n' | b'\r') {
+            after += 1;
+        }
+        if after < len && haystack[after] == b':' {
+            continue;
+        }
+
+        let val = &haystack[str_start..end];
+        if value_bytes_contain_relative_now(val) {
             return true;
         }
-        pos = idx + 1;
+    }
+    false
+}
+
+#[inline]
+fn value_bytes_contain_relative_now(val: &[u8]) -> bool {
+    // 1. Check trimmed prefix for `"now"`, `"now+..."`, `"now-..."`, `"now/..."`.
+    let mut s = 0;
+    while s < val.len() && matches!(val[s], b' ' | b'\t' | b'\n' | b'\r') {
+        s += 1;
+    }
+    let trimmed = &val[s..];
+    if trimmed.len() >= 3
+        && trimmed[0].eq_ignore_ascii_case(&b'n')
+        && trimmed[1].eq_ignore_ascii_case(&b'o')
+        && trimmed[2].eq_ignore_ascii_case(&b'w')
+    {
+        if trimmed.len() == 3
+            || matches!(
+                trimmed[3],
+                b'+' | b'-' | b'/' | b' ' | b'\t' | b'\n' | b'\r'
+            )
+        {
+            return true;
+        }
+    }
+
+    // 2. Check for `\u006e` / `\u004e` JSON unicode escape of `n`/`N` or embedded `now` tokens
+    //    inside `query_string` expressions (e.g. `date:[now-1d TO now]`).
+    let mut i = 0;
+    while i < trimmed.len() {
+        if trimmed[i] == b'\\' && i + 6 <= trimmed.len() && trimmed[i + 1] == b'u' {
+            let hex = &trimmed[i + 2..i + 6];
+            if hex.eq_ignore_ascii_case(b"006e") || hex.eq_ignore_ascii_case(b"004e") {
+                return true;
+            }
+            i += 6;
+            continue;
+        }
+        if i + 3 <= trimmed.len()
+            && trimmed[i].eq_ignore_ascii_case(&b'n')
+            && trimmed[i + 1].eq_ignore_ascii_case(&b'o')
+            && trimmed[i + 2].eq_ignore_ascii_case(&b'w')
+        {
+            let before_ok = i == 0
+                || matches!(
+                    trimmed[i - 1],
+                    b'[' | b'{' | b' ' | b'\t' | b':' | b'('
+                );
+            let after_ok = i + 3 == trimmed.len()
+                || matches!(
+                    trimmed[i + 3],
+                    b'+' | b'-' | b'/' | b']' | b'}' | b' ' | b'\t' | b')'
+                );
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
     }
     false
 }

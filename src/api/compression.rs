@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use http::StatusCode;
@@ -48,50 +48,61 @@ pub fn parse_content_encoding(header: &str) -> RequestEncoding {
     }
 }
 
-/// Negotiates response encoding from an `Accept-Encoding` header.
-/// Prefers `zstd` over `gzip` when both are accepted with non-zero quality.
+/// Negotiates response encoding from an `Accept-Encoding` header respecting RFC 9110 `q`-weights
+/// (including explicit `identity;q=...` preferences). Prefers the highest positive `q` value,
+/// breaking ties in favor of `zstd` over `gzip` over `identity`.
 #[inline]
 pub fn negotiate_accept_encoding(header: &str) -> ResponseEncoding {
-    let mut accepts_zstd = false;
-    let mut accepts_gzip = false;
+    let mut zstd_q: f32 = 0.0;
+    let mut gzip_q: f32 = 0.0;
+    let mut identity_q: Option<f32> = None;
 
     for part in header.split(',') {
         let mut segments = part.split(';');
         let Some(enc) = segments.next().map(|s| s.trim()) else {
             continue;
         };
-        let mut rejected = false;
+        let mut q: f32 = 1.0;
+        let mut invalid = false;
         for param in segments {
             let p = param.trim();
-            if let Some(q) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
-                if let Ok(qval) = q.trim().parse::<f32>() {
-                    if qval <= 0.0 {
-                        rejected = true;
+            if let Some(qstr) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                match qstr.trim().parse::<f32>() {
+                    Ok(qval) if qval.is_finite() && (0.0..=1.0).contains(&qval) => {
+                        q = qval;
+                    }
+                    _ => {
+                        invalid = true;
+                        break;
                     }
                 }
             }
         }
-        if rejected {
+        if invalid {
             continue;
         }
         if enc.eq_ignore_ascii_case("zstd") {
-            accepts_zstd = true;
+            zstd_q = q;
         } else if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
-            accepts_gzip = true;
+            gzip_q = q;
+        } else if enc.eq_ignore_ascii_case("identity") {
+            identity_q = Some(q);
         }
     }
 
-    if accepts_zstd {
-        ResponseEncoding::Zstd
-    } else if accepts_gzip {
-        ResponseEncoding::Gzip
-    } else {
+    let id_q = identity_q.unwrap_or(0.0);
+    let best_compressed = zstd_q.max(gzip_q);
+    if best_compressed <= 0.0 || id_q > best_compressed {
         ResponseEncoding::Identity
+    } else if zstd_q >= gzip_q {
+        ResponseEncoding::Zstd
+    } else {
+        ResponseEncoding::Gzip
     }
 }
 
 /// Decompresses an HTTP request body (`gzip` or `zstd`) with a strict output size cap
-/// to guard against decompression bombs.
+/// to guard against decompression bombs. Supports multi-member gzip streams.
 pub fn decompress_body(
     encoding: RequestEncoding,
     raw: &[u8],
@@ -102,7 +113,7 @@ pub fn decompress_body(
         RequestEncoding::Identity => Ok(raw.to_vec()),
         RequestEncoding::Unsupported => Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
         RequestEncoding::Gzip => {
-            let mut decoder = GzDecoder::new(raw).take(limit);
+            let mut decoder = MultiGzDecoder::new(raw).take(limit);
             let mut out = Vec::with_capacity(raw.len().saturating_mul(3).min(max_bytes));
             decoder
                 .read_to_end(&mut out)

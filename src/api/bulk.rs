@@ -74,44 +74,59 @@ pub fn execute_bulk(
 
     let ops = parse_ndjson_operations(default_index, raw_bytes)?;
 
-    let mut results: Vec<Option<Map<String, Value>>> = (0..ops.len()).map(|_| None).collect();
-    let mut per_index: HashMap<String, Vec<(usize, &BulkOperation<'_>)>> = HashMap::new();
-    for (idx, op) in ops.iter().enumerate() {
-        per_index.entry(op.index.clone()).or_default().push((idx, op));
-    }
-
     let mut has_errors = false;
-
-    for (index_name, indexed_ops) in per_index {
-        let managed = match engine.get_index(&index_name) {
-            Ok(m) => m,
+    let mut results: Vec<Option<Map<String, Value>>> = (0..ops.len()).map(|_| None).collect();
+    // Resolve aliases to concrete indices BEFORE grouping so mixed alias + concrete-name ops
+    // on the same index execute in deterministic input order within a single batch.
+    let mut index_order: Vec<String> = Vec::new();
+    let mut per_index: HashMap<
+        String,
+        (
+            Arc<crate::engine::ManagedIndex>,
+            Vec<(usize, &BulkOperation<'_>)>,
+        ),
+    > = HashMap::new();
+    for (idx, op) in ops.iter().enumerate() {
+        match engine.get_write_index(&op.index) {
+            Ok(managed) => {
+                let concrete = managed.name.clone();
+                if !per_index.contains_key(&concrete) {
+                    index_order.push(concrete.clone());
+                }
+                per_index
+                    .entry(concrete)
+                    .or_insert_with(|| (managed, Vec::new()))
+                    .1
+                    .push((idx, op));
+            }
             Err(err) => {
                 has_errors = true;
                 let err_resp = err.to_error_response();
-                for (pos, op) in indexed_ops {
-                    results[pos] = Some(wrap_bulk_item(
-                        op.kind.action_name(),
-                        BulkItemResult {
-                            _index: op.index.clone(),
-                            _type: "_doc".to_string(),
-                            _id: op.id.clone(),
-                            _version: None,
-                            result: None,
-                            _seq_no: None,
-                            _primary_term: None,
-                            status: err_resp.status,
-                            error: Some(ErrorBody {
-                                error_type: err_resp.error.error_type.clone(),
-                                reason: err_resp.error.reason.clone(),
-                            }),
-                        },
-                    ));
-                }
-                continue;
+                results[idx] = Some(wrap_bulk_item(
+                    op.kind.action_name(),
+                    BulkItemResult {
+                        _index: op.index.clone(),
+                        _type: "_doc".to_string(),
+                        _id: op.id.clone(),
+                        _version: None,
+                        result: None,
+                        _seq_no: None,
+                        _primary_term: None,
+                        status: err_resp.status,
+                        error: Some(ErrorBody {
+                            error_type: err_resp.error.error_type.clone(),
+                            reason: err_resp.error.reason.clone(),
+                        }),
+                    },
+                ));
             }
-        };
+        }
+    }
 
-        let concrete_name = managed.name.clone();
+    for concrete_name in index_order {
+        let Some((managed, indexed_ops)) = per_index.remove(&concrete_name) else {
+            continue;
+        };
 
         let runtime_opt = match managed.runtime_if_ready()? {
             Some(rt) => Some(rt),
@@ -173,10 +188,13 @@ pub fn execute_bulk(
                 }
                 let mut all = Vec::with_capacity(indexed_ops.len());
                 for th in thread_handles {
-                    all.extend(th.join().unwrap());
+                    let chunk_out = th.join().map_err(|_| {
+                        EngineError::Internal("bulk preparation worker panicked".to_string())
+                    })?;
+                    all.extend(chunk_out);
                 }
-                all
-            })
+                Ok::<_, EngineError>(all)
+            })?
         } else {
             indexed_ops
                 .iter()
@@ -435,13 +453,26 @@ fn parse_ndjson_operations<'a>(
             })?
             .to_string();
 
-        let id_opt = meta_obj
-            .get("_id")
-            .and_then(|v| {
+        let id_opt = match meta_obj.get("_id") {
+            None | Some(simd_json::BorrowedValue::Static(simd_json::StaticNode::Null)) => None,
+            Some(v) => {
                 use simd_json::prelude::*;
-                v.as_str()
-            })
-            .map(|s| s.to_string());
+                if let Some(s) = v.as_str() {
+                    Some(s.to_string())
+                } else if let Some(n) = v.as_i64() {
+                    Some(n.to_string())
+                } else if let Some(n) = v.as_u64() {
+                    Some(n.to_string())
+                } else if let Some(b) = v.as_bool() {
+                    Some(b.to_string())
+                } else {
+                    return Err(EngineError::QueryParsing(format!(
+                        "bulk action [_id] at line {} must be a scalar value",
+                        i + 1
+                    )));
+                }
+            }
+        };
 
         i += 1;
 

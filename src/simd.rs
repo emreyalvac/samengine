@@ -67,7 +67,9 @@ pub fn is_all_ascii_whitespace(bytes: &[u8]) -> bool {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        bytes.iter().all(|b| b.is_ascii_whitespace())
+        bytes
+            .iter()
+            .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
     }
 }
 
@@ -329,20 +331,22 @@ unsafe fn max_f32_neon(scores: &[f32]) -> f32 {
     let mut i = 0usize;
     let mut acc = f32::NEG_INFINITY;
     if len >= 4 {
-        let mut vacc = vld1q_f32(scores.as_ptr());
-        i = 4;
+        let mut vacc = vdupq_n_f32(f32::NEG_INFINITY);
         while i + 4 <= len {
             let v = vld1q_f32(scores.as_ptr().add(i));
-            vacc = vmaxq_f32(vacc, v);
+            vacc = vmaxnmq_f32(vacc, v);
             i += 4;
         }
-        acc = vmaxvq_f32(vacc);
+        acc = vmaxnmvq_f32(vacc);
     }
     while i < len {
         if scores[i] > acc {
             acc = scores[i];
         }
         i += 1;
+    }
+    if acc == f32::NEG_INFINITY && !scores.iter().any(|&x| x == f32::NEG_INFINITY) {
+        return f32::NAN;
     }
     acc
 }
@@ -356,22 +360,29 @@ unsafe fn max_f32_sse(scores: &[f32]) -> f32 {
     let mut i = 0usize;
     let mut acc = f32::NEG_INFINITY;
     if len >= 4 {
-        let mut vacc = _mm_loadu_ps(scores.as_ptr());
-        i = 4;
+        let mut vacc = _mm_set1_ps(f32::NEG_INFINITY);
         while i + 4 <= len {
             let v = _mm_loadu_ps(scores.as_ptr().add(i));
-            vacc = _mm_max_ps(vacc, v);
+            // `_mm_max_ps(v, vacc)` returns `vacc` when `v` is NaN, ignoring NaNs consistently.
+            vacc = _mm_max_ps(v, vacc);
             i += 4;
         }
         let mut tmp = [0.0f32; 4];
         _mm_storeu_ps(tmp.as_mut_ptr(), vacc);
-        acc = tmp[0].max(tmp[1]).max(tmp[2]).max(tmp[3]);
+        for x in tmp {
+            if x > acc {
+                acc = x;
+            }
+        }
     }
     while i < len {
         if scores[i] > acc {
             acc = scores[i];
         }
         i += 1;
+    }
+    if acc == f32::NEG_INFINITY && !scores.iter().any(|&x| x == f32::NEG_INFINITY) {
+        return f32::NAN;
     }
     acc
 }
@@ -421,20 +432,18 @@ unsafe fn sum_min_max_f64_neon(values: &[f64]) -> (f64, f64, f64) {
 
     if len >= 2 {
         let mut vsum = vdupq_n_f64(0.0);
-        let mut vmin = vld1q_f64(values.as_ptr());
-        let mut vmax = vmin;
-        vsum = vaddq_f64(vsum, vmin);
-        i = 2;
+        let mut vmin = vdupq_n_f64(f64::INFINITY);
+        let mut vmax = vdupq_n_f64(f64::NEG_INFINITY);
         while i + 2 <= len {
             let v = vld1q_f64(values.as_ptr().add(i));
             vsum = vaddq_f64(vsum, v);
-            vmin = vminq_f64(vmin, v);
-            vmax = vmaxq_f64(vmax, v);
+            vmin = vminnmq_f64(vmin, v);
+            vmax = vmaxnmq_f64(vmax, v);
             i += 2;
         }
         sum = vaddvq_f64(vsum);
-        min = vminvq_f64(vmin);
-        max = vmaxvq_f64(vmax);
+        min = vminnmvq_f64(vmin);
+        max = vmaxnmvq_f64(vmax);
     }
 
     while i < len {
@@ -464,15 +473,13 @@ unsafe fn sum_min_max_f64_sse2(values: &[f64]) -> (f64, f64, f64) {
 
     if len >= 2 {
         let mut vsum = _mm_setzero_pd();
-        let mut vmin = _mm_loadu_pd(values.as_ptr());
-        let mut vmax = vmin;
-        vsum = _mm_add_pd(vsum, vmin);
-        i = 2;
+        let mut vmin = _mm_set1_pd(f64::INFINITY);
+        let mut vmax = _mm_set1_pd(f64::NEG_INFINITY);
         while i + 2 <= len {
             let v = _mm_loadu_pd(values.as_ptr().add(i));
             vsum = _mm_add_pd(vsum, v);
-            vmin = _mm_min_pd(vmin, v);
-            vmax = _mm_max_pd(vmax, v);
+            vmin = _mm_min_pd(v, vmin);
+            vmax = _mm_max_pd(v, vmax);
             i += 2;
         }
         let mut s_arr = [0.0f64; 2];
@@ -696,18 +703,57 @@ unsafe fn l2_squared_f32_sse2(a: *const f32, b: *const f32, len: usize) -> f32 {
     sum
 }
 
-/// Normalizes an `f32` vector in place to unit L2 length and returns its original L2 norm.
+/// Normalizes an `f32` vector in place to unit L2 length and returns its original L2 norm
+/// (or `0.0` for zero vectors). Handles huge/subnormal finite vectors without `f32` square overflow.
 #[inline]
 pub fn normalize_in_place_f32(v: &mut [f32]) -> f32 {
     let norm_sq = dot_product_f32(v, v);
-    let norm = norm_sq.sqrt();
-    if norm > 0.0 && norm.is_finite() {
-        let inv = 1.0 / norm;
+    if norm_sq > 0.0 && norm_sq.is_finite() {
+        let norm = norm_sq.sqrt();
+        if norm > 0.0 && norm.is_finite() {
+            let inv = 1.0 / norm;
+            for x in v.iter_mut() {
+                *x *= inv;
+            }
+            return norm;
+        }
+    }
+
+    // Numerically stable fallback when `dot_product_f32(v, v)` overflowed to infinity or
+    // underflowed to zero despite finite non-zero components.
+    let mut max_abs = 0.0f32;
+    for &x in v.iter() {
+        if !x.is_finite() {
+            return f32::NAN;
+        }
+        let a = x.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+
+    let inv_max = 1.0 / max_abs;
+    for x in v.iter_mut() {
+        *x *= inv_max;
+    }
+    let scaled_norm = dot_product_f32(v, v).sqrt();
+    if scaled_norm > 0.0 && scaled_norm.is_finite() {
+        let inv = 1.0 / scaled_norm;
         for x in v.iter_mut() {
             *x *= inv;
         }
+        let full = (max_abs as f64) * (scaled_norm as f64);
+        if full.is_finite() {
+            full as f32
+        } else {
+            f32::MAX
+        }
+    } else {
+        0.0
     }
-    norm
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime as ChronoDateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime as ChronoDateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serde_json::{json, Map, Value};
 use simd_json::prelude::*;
 use simd_json::BorrowedValue;
@@ -140,6 +140,9 @@ pub struct IndexMapping {
     /// `"type": "object"`, or `"type": "flattened"` where arbitrary child fields are stored
     /// in `_source` even if the top-level mapping is `"strict"`.
     pub flexible_prefixes: Vec<String>,
+    /// Object subtrees configured with `"enabled": false` whose contents are stored in `_source`
+    /// only (neither indexed nor recorded in `_field_names`).
+    pub disabled_prefixes: Vec<String>,
     /// Optional raw ES `_meta` block (used by Kibana to track migration metadata).
     pub meta: Option<Value>,
 }
@@ -162,6 +165,7 @@ impl IndexMapping {
         let mut primary_fields = BTreeMap::new();
         let mut vector_fields = BTreeMap::new();
         let mut flexible_prefixes = Vec::new();
+        let mut disabled_prefixes = Vec::new();
         parse_properties(
             "",
             props,
@@ -169,6 +173,7 @@ impl IndexMapping {
             &mut primary_fields,
             &mut vector_fields,
             &mut flexible_prefixes,
+            &mut disabled_prefixes,
         )?;
 
         Ok(Some(Self {
@@ -178,6 +183,7 @@ impl IndexMapping {
             primary_fields,
             vector_fields,
             flexible_prefixes,
+            disabled_prefixes,
             meta: spec._meta.clone(),
         }))
     }
@@ -214,12 +220,21 @@ impl IndexMapping {
             primary_fields,
             vector_fields: BTreeMap::new(),
             flexible_prefixes: Vec::new(),
+            disabled_prefixes: Vec::new(),
             meta: None,
         })
     }
 
     pub fn is_under_flexible_prefix(&self, path: &str) -> bool {
         self.flexible_prefixes.iter().any(|prefix| {
+            path == prefix
+                || (path.starts_with(prefix)
+                    && path.as_bytes().get(prefix.len()) == Some(&b'.'))
+        })
+    }
+
+    pub fn is_under_disabled_prefix(&self, path: &str) -> bool {
+        self.disabled_prefixes.iter().any(|prefix| {
             path == prefix
                 || (path.starts_with(prefix)
                     && path.as_bytes().get(prefix.len()) == Some(&b'.'))
@@ -418,6 +433,7 @@ fn parse_properties(
     primary_fields: &mut BTreeMap<String, FieldMapping>,
     vector_fields: &mut BTreeMap<String, VectorFieldSpec>,
     flexible_prefixes: &mut Vec<String>,
+    disabled_prefixes: &mut Vec<String>,
 ) -> EngineResult<()> {
     for (raw_name, def) in props {
         if raw_name.starts_with('_') {
@@ -448,6 +464,7 @@ fn parse_properties(
         let type_opt = def_obj.get("type").and_then(|v| v.as_str());
 
         if !enabled {
+            disabled_prefixes.push(full_name.clone());
             flexible_prefixes.push(full_name);
             continue;
         }
@@ -469,6 +486,7 @@ fn parse_properties(
                 primary_fields,
                 vector_fields,
                 flexible_prefixes,
+                disabled_prefixes,
             )?;
             continue;
         }
@@ -638,10 +656,22 @@ fn infer_value_field(
             }
         }
         Value::Array(arr) => {
+            let mut saw_scalar = false;
             for item in arr {
-                if !item.is_null() {
-                    infer_value_field(full_name, item, fields, primary_fields);
-                    break;
+                match item {
+                    Value::Null => {}
+                    Value::Object(map) => {
+                        infer_object_fields(full_name, map, fields, primary_fields);
+                    }
+                    Value::Array(_) => {
+                        infer_value_field(full_name, item, fields, primary_fields);
+                    }
+                    other => {
+                        if !saw_scalar {
+                            infer_value_field(full_name, other, fields, primary_fields);
+                            saw_scalar = true;
+                        }
+                    }
                 }
             }
         }
@@ -704,6 +734,11 @@ fn visit_serde_object(
             path_buf.push('.');
         }
         path_buf.push_str(k);
+
+        if mapping.is_under_disabled_prefix(path_buf.as_str()) {
+            path_buf.truncate(base_len);
+            continue;
+        }
 
         if let Some(vspec) = mapping.vector_fields.get(path_buf.as_str()) {
             if !v.is_null() {
@@ -940,9 +975,13 @@ fn visit_borrowed_object(
 ) -> EngineResult<()> {
     let base_len = path_buf.len();
     let has_vectors = !mapping.vector_fields.is_empty();
+    let has_disabled = !mapping.disabled_prefixes.is_empty();
     for (k, v) in obj.iter() {
         let key_str: &str = k.as_ref();
         if base_len == 0 {
+            if has_disabled && mapping.is_under_disabled_prefix(key_str) {
+                continue;
+            }
             if has_vectors {
                 if let Some(&vspec) = mapping.vector_fields.get(key_str) {
                     if !matches!(v, BorrowedValue::Static(simd_json::StaticNode::Null)) {
@@ -1005,6 +1044,10 @@ fn visit_borrowed_object(
 
         path_buf.push('.');
         path_buf.push_str(key_str);
+        if has_disabled && mapping.is_under_disabled_prefix(path_buf.as_str()) {
+            path_buf.truncate(base_len);
+            continue;
+        }
         if has_vectors {
             if let Some(&vspec) = mapping.vector_fields.get(path_buf.as_str()) {
                 if !matches!(v, BorrowedValue::Static(simd_json::StaticNode::Null)) {
@@ -1118,7 +1161,7 @@ fn add_borrowed_value_to_doc(
         FieldType::Long | FieldType::Integer => {
             let n = value
                 .as_i64()
-                .or_else(|| value.as_u64().map(|u| u as i64))
+                .or_else(|| value.as_u64().and_then(|u| i64::try_from(u).ok()))
                 .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
                 .ok_or_else(|| {
                     EngineError::MapperParsing(format!(
@@ -1134,6 +1177,7 @@ fn add_borrowed_value_to_doc(
                 .or_else(|| value.as_i64().map(|i| i as f64))
                 .or_else(|| value.as_u64().map(|u| u as f64))
                 .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                .filter(|f| f.is_finite())
                 .ok_or_else(|| {
                     EngineError::MapperParsing(format!(
                         "failed to parse field [{field_name}] of type [{}]: invalid float",
@@ -1237,7 +1281,9 @@ fn add_value_to_doc(
 
 pub fn parse_i64_value(v: &Value) -> Option<i64> {
     match v {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|u| u as i64)),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
@@ -1245,8 +1291,8 @@ pub fn parse_i64_value(v: &Value) -> Option<i64> {
 
 pub fn parse_f64_value(v: &Value) -> Option<f64> {
     match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         _ => None,
     }
 }
@@ -1318,38 +1364,80 @@ pub fn parse_date_value(v: &Value) -> Option<TantivyDateTime> {
     }
 }
 
-/// Basic Elasticsearch date math support (`now-15m`, `now-24h`, `now-7d`, `now+1h`, `now/d`) used
-/// by Kibana Discover's default relative time range picker!
+/// Elasticsearch date math support (`now-15m`, `now-1h+30m`, `now/d`, `now/d-1d`, `now-7d/d+2h`)
+/// evaluated strictly left-to-right with checked arithmetic and UTC calendar rounding.
 fn parse_date_math(expr: &str) -> Option<TantivyDateTime> {
     let rest = expr.strip_prefix("now")?;
     let mut ms = Utc::now().timestamp_millis();
     if rest.is_empty() {
         return Some(TantivyDateTime::from_timestamp_millis(ms));
     }
-    // Strip optional rounding suffix like `/d`, `/m`, `/h`
-    let math_part = rest.split('/').next().unwrap_or("");
-    if !math_part.is_empty() {
-        let sign = match math_part.as_bytes().first()? {
-            b'-' => -1i64,
-            b'+' => 1i64,
+
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' | b'-' => {
+                let sign: i64 = if bytes[i] == b'-' { -1 } else { 1 };
+                i += 1;
+                let num_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == num_start {
+                    return None;
+                }
+                let amount: i64 = rest[num_start..i].parse().ok()?;
+                let unit_start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'+' | b'-' | b'/') {
+                    i += 1;
+                }
+                let unit = &rest[unit_start..i];
+                let unit_ms: i64 = match unit {
+                    "ms" => 1,
+                    "s" => 1_000,
+                    "m" => 60_000,
+                    "h" => 3_600_000,
+                    "d" => 86_400_000,
+                    "w" => 7 * 86_400_000,
+                    "M" => 30 * 86_400_000,
+                    "y" => 365 * 86_400_000,
+                    _ => return None,
+                };
+                let delta = amount.checked_mul(unit_ms)?.checked_mul(sign)?;
+                ms = ms.checked_add(delta)?;
+            }
+            b'/' => {
+                i += 1;
+                let unit_start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'+' | b'-' | b'/') {
+                    i += 1;
+                }
+                let unit = &rest[unit_start..i];
+                let dt = ChronoDateTime::<Utc>::from_timestamp_millis(ms)?;
+                let rounded = match unit {
+                    "s" => dt.with_nanosecond(0)?,
+                    "m" => dt.with_second(0)?.with_nanosecond(0)?,
+                    "h" => dt.with_minute(0)?.with_second(0)?.with_nanosecond(0)?,
+                    "d" => dt.date_naive().and_hms_opt(0, 0, 0)?.and_utc(),
+                    "w" => {
+                        let days_from_mon = dt.weekday().num_days_from_monday() as i64;
+                        let monday = dt.date_naive() - chrono::Duration::days(days_from_mon);
+                        monday.and_hms_opt(0, 0, 0)?.and_utc()
+                    }
+                    "M" => NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)?
+                        .and_hms_opt(0, 0, 0)?
+                        .and_utc(),
+                    "y" => NaiveDate::from_ymd_opt(dt.year(), 1, 1)?
+                        .and_hms_opt(0, 0, 0)?
+                        .and_utc(),
+                    _ => return None,
+                };
+                ms = rounded.timestamp_millis();
+            }
             _ => return None,
-        };
-        let body = &math_part[1..];
-        let unit_pos = body.find(|c: char| !c.is_ascii_digit())?;
-        let amount: i64 = body[..unit_pos].parse().ok()?;
-        let unit = &body[unit_pos..];
-        let unit_ms: i64 = match unit {
-            "ms" => 1,
-            "s" => 1_000,
-            "m" => 60_000,
-            "h" => 3_600_000,
-            "d" => 86_400_000,
-            "w" => 7 * 86_400_000,
-            "M" => 30 * 86_400_000,
-            "y" => 365 * 86_400_000,
-            _ => return None,
-        };
-        ms += sign * amount * unit_ms;
+        }
     }
+
     Some(TantivyDateTime::from_timestamp_millis(ms))
 }

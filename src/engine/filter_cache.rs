@@ -17,6 +17,8 @@ use tantivy::query::Scorer;
 use tantivy::{DocId, DocSet, Score, SegmentId, TERMINATED};
 
 const NUM_SHARDS: usize = 16;
+/// Default per-index heap budget for cached segment filter bitsets (64 MiB).
+const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Immutable cached set of matching `DocId`s within a single Tantivy segment.
 #[derive(Debug)]
@@ -76,6 +78,16 @@ impl CachedDocSet {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Estimated heap memory usage in bytes for enforcing the filter cache byte budget.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            CachedDocSet::Empty => 0,
+            CachedDocSet::Sparse(v) => v.capacity() * std::mem::size_of::<u32>(),
+            CachedDocSet::Dense { words, .. } => words.capacity() * std::mem::size_of::<u64>(),
+        }
     }
 }
 
@@ -290,11 +302,13 @@ struct FilterCacheEntry {
     segment_id: SegmentId,
     canonical_key: String,
     docset: Arc<CachedDocSet>,
+    bytes: usize,
 }
 
 struct FilterCacheShard {
     map: FxHashMap<u64, FilterCacheEntry>,
     order: VecDeque<u64>,
+    bytes_used: usize,
 }
 
 impl FilterCacheShard {
@@ -302,32 +316,47 @@ impl FilterCacheShard {
         Self {
             map: FxHashMap::default(),
             order: VecDeque::new(),
+            bytes_used: 0,
         }
     }
 }
 
 /// 16-way sharded per-segment filter doc-set cache owned by each `IndexRuntime`.
+/// Bounded by both entry count and heap byte budget so broad filters cannot OOM the engine.
 pub struct SegmentFilterCache {
     max_entries_per_shard: usize,
+    max_bytes_per_shard: usize,
     shards: [RwLock<FilterCacheShard>; NUM_SHARDS],
     hits: AtomicU64,
     misses: AtomicU64,
     entries: AtomicU64,
+    bytes_used: AtomicU64,
 }
 
 impl SegmentFilterCache {
     pub fn new(max_entries: usize) -> Self {
-        let per_shard = if max_entries == 0 {
+        Self::with_limits(max_entries, DEFAULT_MAX_BYTES)
+    }
+
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        let per_shard = if max_entries == 0 || max_bytes == 0 {
             0
         } else {
             (max_entries + NUM_SHARDS - 1) / NUM_SHARDS
         };
+        let bytes_per_shard = if per_shard == 0 {
+            0
+        } else {
+            ((max_bytes + NUM_SHARDS - 1) / NUM_SHARDS).max(1)
+        };
         Self {
             max_entries_per_shard: per_shard,
+            max_bytes_per_shard: bytes_per_shard,
             shards: std::array::from_fn(|_| RwLock::new(FilterCacheShard::new())),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             entries: AtomicU64::new(0),
+            bytes_used: AtomicU64::new(0),
         }
     }
 
@@ -377,6 +406,11 @@ impl SegmentFilterCache {
         if !self.is_enabled() {
             return;
         }
+        let entry_bytes = docset.heap_bytes() + canonical_key.capacity() + 64;
+        // Skip caching single oversized docsets that exceed a single shard's byte budget.
+        if entry_bytes > self.max_bytes_per_shard {
+            return;
+        }
         let h = Self::entry_hash(segment_id, key_hash);
         let shard = &self.shards[(h as usize) & (NUM_SHARDS - 1)];
         let Ok(mut guard) = shard.write() else {
@@ -387,18 +421,35 @@ impl SegmentFilterCache {
             segment_id,
             canonical_key,
             docset,
+            bytes: entry_bytes,
         };
-        if guard.map.insert(h, entry).is_none() {
+        if let Some(prev) = guard.map.insert(h, entry) {
+            guard.bytes_used = guard.bytes_used.saturating_sub(prev.bytes);
+            self.bytes_used.fetch_sub(prev.bytes as u64, Ordering::Relaxed);
+            if let Some(pos) = guard.order.iter().position(|&k| k == h) {
+                guard.order.remove(pos);
+            }
+            guard.order.push_back(h);
+        } else {
             guard.order.push_back(h);
             self.entries.fetch_add(1, Ordering::Relaxed);
-            while guard.map.len() > self.max_entries_per_shard {
-                if let Some(oldest) = guard.order.pop_front() {
-                    if guard.map.remove(&oldest).is_some() {
-                        self.entries.fetch_sub(1, Ordering::Relaxed);
-                    }
-                } else {
-                    break;
+        }
+        guard.bytes_used = guard.bytes_used.saturating_add(entry_bytes);
+        self.bytes_used
+            .fetch_add(entry_bytes as u64, Ordering::Relaxed);
+
+        while guard.map.len() > self.max_entries_per_shard
+            || guard.bytes_used > self.max_bytes_per_shard
+        {
+            if let Some(oldest) = guard.order.pop_front() {
+                if let Some(removed) = guard.map.remove(&oldest) {
+                    guard.bytes_used = guard.bytes_used.saturating_sub(removed.bytes);
+                    self.entries.fetch_sub(1, Ordering::Relaxed);
+                    self.bytes_used
+                        .fetch_sub(removed.bytes as u64, Ordering::Relaxed);
                 }
+            } else {
+                break;
             }
         }
     }
@@ -411,13 +462,21 @@ impl SegmentFilterCache {
         for shard in &self.shards {
             if let Ok(mut guard) = shard.write() {
                 let before = guard.map.len();
-                guard
-                    .map
-                    .retain(|_, entry| live_segments.contains(&entry.segment_id));
+                let mut reclaimed_bytes = 0usize;
+                guard.map.retain(|_, entry| {
+                    let keep = live_segments.contains(&entry.segment_id);
+                    if !keep {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(entry.bytes);
+                    }
+                    keep
+                });
                 let after = guard.map.len();
                 if after < before {
+                    guard.bytes_used = guard.bytes_used.saturating_sub(reclaimed_bytes);
                     self.entries
                         .fetch_sub((before - after) as u64, Ordering::Relaxed);
+                    self.bytes_used
+                        .fetch_sub(reclaimed_bytes as u64, Ordering::Relaxed);
                     let remaining_keys = &guard.map;
                     let mut new_order = VecDeque::with_capacity(after);
                     for k in guard.order.iter().copied() {
@@ -429,6 +488,11 @@ impl SegmentFilterCache {
                 }
             }
         }
+    }
+
+    #[inline]
+    pub fn bytes_used(&self) -> u64 {
+        self.bytes_used.load(Ordering::Relaxed)
     }
 
     #[inline]
