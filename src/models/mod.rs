@@ -25,7 +25,7 @@ pub struct VersionInfo {
     pub engine: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct CreateIndexRequest {
     #[serde(default)]
     pub settings: Option<Value>,
@@ -77,7 +77,7 @@ pub struct AcknowledgedResponse {
     pub acknowledged: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct IndexDocResponse {
     pub _index: String,
     pub _type: String,
@@ -105,7 +105,7 @@ pub struct GetDocResponse {
     pub _source: Option<Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct DeleteDocResponse {
     pub _index: String,
     pub _type: String,
@@ -122,7 +122,7 @@ pub struct RefreshResponse {
     pub _shards: ShardsInfo,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ShardsInfo {
     pub total: u32,
     pub successful: u32,
@@ -141,7 +141,7 @@ impl ShardsInfo {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub took: u64,
     pub timed_out: bool,
@@ -151,20 +151,20 @@ pub struct SearchResponse {
     pub aggregations: Option<Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct HitsEnvelope {
     pub total: TotalHits,
     pub max_score: Option<f32>,
     pub hits: Vec<SearchHit>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TotalHits {
     pub value: u64,
     pub relation: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SearchHit {
     pub _index: String,
     pub _type: String,
@@ -184,7 +184,7 @@ pub struct SearchHit {
     pub sort: Option<Vec<Value>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BulkResponse {
     pub took: u64,
     pub errors: bool,

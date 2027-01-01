@@ -45,6 +45,10 @@ pub struct Engine {
     pub query_cache: QueryCache,
     storage: Arc<dyn IndexStorage>,
     indices: Arc<RwLock<HashMap<String, Arc<ManagedIndex>>>>,
+    /// Physical shard indices owned locally in cluster mode: `(logical_index, shard_id)`.
+    /// Kept isolated from `indices` so standalone mode has zero overhead and internal shards
+    /// never leak into `_cat/indices` or wildcard index resolution.
+    shards: Arc<RwLock<HashMap<(String, u32), Arc<ManagedIndex>>>>,
     /// alias_name -> set of concrete index names
     aliases: Arc<RwLock<BTreeMap<String, BTreeSet<String>>>>,
     /// Legacy `_template/{name}` store
@@ -69,6 +73,7 @@ impl Engine {
             query_cache: QueryCache::new(cache_max),
             storage,
             indices: Arc::new(RwLock::new(HashMap::new())),
+            shards: Arc::new(RwLock::new(HashMap::new())),
             aliases: Arc::new(RwLock::new(BTreeMap::new())),
             templates: Arc::new(RwLock::new(BTreeMap::new())),
             index_templates: Arc::new(RwLock::new(BTreeMap::new())),
@@ -83,7 +88,7 @@ impl Engine {
         self.storage.mode_name()
     }
 
-    /// Commits and reloads all dirty indices. Called periodically by the `monoio` timer loop.
+    /// Commits and reloads all dirty indices (and cluster shards). Called periodically by the `monoio` timer loop.
     pub fn refresh_dirty_indices(&self) {
         let snapshot: Vec<Arc<ManagedIndex>> = match self.indices.read() {
             Ok(map) => map.values().cloned().collect(),
@@ -96,6 +101,139 @@ impl Engine {
                 }
             }
         }
+        let shard_snapshot: Vec<((String, u32), Arc<ManagedIndex>)> = match self.shards.read() {
+            Ok(map) => map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
+            Err(_) => return,
+        };
+        for ((index_name, shard_id), idx) in shard_snapshot {
+            if let Ok(Some(rt)) = idx.runtime_if_ready() {
+                if let Err(err) = rt.refresh_if_dirty() {
+                    warn!(index = %index_name, shard = shard_id, %err, "background shard auto-refresh failed");
+                }
+            }
+        }
+    }
+
+    /// Creates or returns an existing local physical shard `(index, shard_id)` for cluster mode.
+    pub fn create_or_ensure_shard(
+        &self,
+        index: &str,
+        shard_id: u32,
+        mut req: CreateIndexRequest,
+    ) -> EngineResult<Arc<ManagedIndex>> {
+        if let Ok(g) = self.shards.read() {
+            if let Some(existing) = g.get(&(index.to_string(), shard_id)) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        self.apply_matching_templates(index, &mut req);
+        let mapping_opt = IndexMapping::from_spec(req.mappings.as_ref())?;
+        let dynamic = IndexMapping::dynamic_from_spec(req.mappings.as_ref())?;
+        let source_enabled = IndexMapping::source_enabled_from_spec(req.mappings.as_ref());
+
+        let mut g = self
+            .shards
+            .write()
+            .map_err(|_| EngineError::Internal("shards registry lock poisoned".to_string()))?;
+        let key = (index.to_string(), shard_id);
+        if let Some(existing) = g.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+
+        let managed = match mapping_opt {
+            Some(mapping) => {
+                let runtime = IndexRuntime::create(
+                    index.to_string(),
+                    mapping,
+                    self.storage.as_ref(),
+                    self.config.writer_memory_bytes,
+                    self.config.searchable_write_buffer,
+                )?;
+                ManagedIndex::new_ready(runtime, req.settings)
+            }
+            None => ManagedIndex::new_pending(
+                index.to_string(),
+                dynamic,
+                source_enabled,
+                req.settings,
+            ),
+        };
+        let arc = Arc::new(managed);
+        g.insert(key, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Looks up a local physical shard `(index, shard_id)`.
+    pub fn get_shard(&self, index: &str, shard_id: u32) -> Option<Arc<ManagedIndex>> {
+        self.shards
+            .read()
+            .ok()
+            .and_then(|g| g.get(&(index.to_string(), shard_id)).cloned())
+    }
+
+    /// Returns or initializes the `IndexRuntime` for a local physical shard.
+    pub fn get_or_init_shard_runtime(
+        &self,
+        index: &str,
+        shard_id: u32,
+        first_doc: &Value,
+    ) -> EngineResult<Arc<IndexRuntime>> {
+        let managed = self.get_shard(index, shard_id).ok_or_else(|| {
+            EngineError::IndexNotFound(format!("{index}[shard {shard_id}]"))
+        })?;
+        managed.get_or_init_runtime(
+            first_doc,
+            self.storage.as_ref(),
+            self.config.writer_memory_bytes,
+            self.config.searchable_write_buffer,
+        )
+    }
+
+    /// Deletes a single local physical shard (used after rebalance cutover).
+    pub fn delete_shard(&self, index: &str, shard_id: u32) -> EngineResult<bool> {
+        let mut g = self
+            .shards
+            .write()
+            .map_err(|_| EngineError::Internal("shards registry lock poisoned".to_string()))?;
+        let removed = g.remove(&(index.to_string(), shard_id)).is_some();
+        if removed {
+            self.query_cache.clear();
+        }
+        Ok(removed)
+    }
+
+    /// Deletes all local physical shards belonging to `index`.
+    pub fn delete_all_shards_for_index(&self, index: &str) -> EngineResult<usize> {
+        let mut g = self
+            .shards
+            .write()
+            .map_err(|_| EngineError::Internal("shards registry lock poisoned".to_string()))?;
+        let keys: Vec<(String, u32)> = g
+            .keys()
+            .filter(|(idx, _)| idx == index)
+            .cloned()
+            .collect();
+        let count = keys.len();
+        for k in keys {
+            g.remove(&k);
+        }
+        if count > 0 {
+            self.query_cache.clear();
+        }
+        Ok(count)
+    }
+
+    /// Lists all locally hosted physical shards.
+    pub fn list_local_shards(&self) -> Vec<(String, u32, Arc<ManagedIndex>)> {
+        self.shards
+            .read()
+            .map(|g| {
+                g.iter()
+                    .map(|((idx, s), m)| (idx.clone(), *s, Arc::clone(m)))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn create_index(&self, name: &str, mut req: CreateIndexRequest) -> EngineResult<()> {
@@ -819,7 +957,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn validate_index_name(name: &str) -> EngineResult<()> {
+pub fn validate_index_name(name: &str) -> EngineResult<()> {
     if name.is_empty() {
         return Err(EngineError::InvalidIndexName(
             name.to_string(),

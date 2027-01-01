@@ -371,6 +371,277 @@ pub fn execute_bulk(
     })
 }
 
+/// Executes an NDJSON bulk payload directly against a single local physical cluster shard
+/// `(index_name, shard_id)` using the same SIMD parser and parallel `TantivyDocument` builder.
+pub fn execute_bulk_on_managed_shard(
+    engine: &Arc<Engine>,
+    index_name: &str,
+    shard_id: u32,
+    raw_bytes: &[u8],
+    commit_at_end: bool,
+) -> EngineResult<BulkResponse> {
+    let start = Instant::now();
+    if raw_bytes.is_empty() {
+        return Ok(BulkResponse {
+            took: 0,
+            errors: false,
+            items: Vec::new(),
+        });
+    }
+    if !raw_bytes.ends_with(b"\n") {
+        return Err(EngineError::IllegalArgument(
+            "The bulk request must be terminated by a newline [\\n]".to_string(),
+        ));
+    }
+
+    let ops = parse_ndjson_operations(Some(index_name), raw_bytes)?;
+    let managed = engine.get_shard(index_name, shard_id).ok_or_else(|| {
+        EngineError::IndexNotFound(format!("{index_name}[shard {shard_id}]"))
+    })?;
+
+    let mut has_errors = false;
+    let mut results: Vec<Option<Map<String, Value>>> = (0..ops.len()).map(|_| None).collect();
+    let indexed_ops: Vec<(usize, &BulkOperation<'_>)> = ops.iter().enumerate().collect();
+
+    let runtime_opt = match managed.runtime_if_ready()? {
+        Some(rt) => Some(rt),
+        None => {
+            let first_doc: Option<Value> = indexed_ops.iter().find_map(|(_, op)| match &op.kind {
+                BulkOpKind::Index(raw) | BulkOpKind::Create(raw) => {
+                    simd::parse_json_value(raw).ok()
+                }
+                BulkOpKind::Update { doc, .. } => Some(doc.clone()),
+                BulkOpKind::Delete => None,
+            });
+            match first_doc {
+                Some(doc) => Some(engine.get_or_init_shard_runtime(index_name, shard_id, &doc)?),
+                None => None,
+            }
+        }
+    };
+
+    let Some(runtime) = runtime_opt else {
+        for (pos, op) in indexed_ops {
+            results[pos] = Some(wrap_bulk_item(
+                "delete",
+                BulkItemResult {
+                    _index: index_name.to_string(),
+                    _type: "_doc".to_string(),
+                    _id: op.id.clone(),
+                    _version: Some(1),
+                    result: Some("not_found".to_string()),
+                    _seq_no: Some(0),
+                    _primary_term: Some(1),
+                    status: 404,
+                    error: None,
+                },
+            ));
+        }
+        return Ok(BulkResponse {
+            took: start.elapsed().as_millis() as u64,
+            errors: false,
+            items: results.into_iter().flatten().collect(),
+        });
+    };
+
+    let prepared: Vec<PreparedOp<'_>> = if indexed_ops.len() >= 512 {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
+        let chunk_size = (indexed_ops.len() + num_threads - 1) / num_threads;
+        let mapping = &runtime.mapping;
+        let handles = &runtime.handles;
+
+        std::thread::scope(|s| {
+            let mut thread_handles = Vec::with_capacity(num_threads);
+            for chunk in indexed_ops.chunks(chunk_size) {
+                thread_handles.push(s.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (_, op) in chunk {
+                        out.push(prepare_single_op(op, mapping, handles));
+                    }
+                    out
+                }));
+            }
+            let mut all = Vec::with_capacity(indexed_ops.len());
+            for th in thread_handles {
+                let chunk_out = th.join().map_err(|_| {
+                    EngineError::Internal("bulk preparation worker panicked".to_string())
+                })?;
+                all.extend(chunk_out);
+            }
+            Ok::<_, EngineError>(all)
+        })?
+    } else {
+        indexed_ops
+            .iter()
+            .map(|(_, op)| prepare_single_op(op, &runtime.mapping, &runtime.handles))
+            .collect()
+    };
+
+    let stage_raw_on_uncommitted = !commit_at_end
+        && runtime.searchable_write_buffer
+        && indexed_ops.len() <= 10_000
+        && runtime.uncommitted_len() + indexed_ops.len() <= 50_000;
+
+    let concrete_name = index_name.to_string();
+    let batch_outcomes = runtime.execute_bulk_batch_with_commit(commit_at_end, |ctx| {
+        ctx.reserve_capacity(indexed_ops.len());
+        let mut outcomes = Vec::with_capacity(indexed_ops.len());
+        for ((pos, op), prep) in indexed_ops.into_iter().zip(prepared.into_iter()) {
+            let (item, failed) = match prep {
+                PreparedOp::Index(doc_res, raw_line) => match doc_res {
+                    Ok((doc, vectors)) => {
+                        let stage = if stage_raw_on_uncommitted {
+                            std::str::from_utf8(raw_line).ok()
+                        } else {
+                            None
+                        };
+                        match ctx.upsert_prebuilt(&op.id, doc, &vectors, stage) {
+                            Ok((existed, meta)) => (
+                                BulkItemResult {
+                                    _index: concrete_name.clone(),
+                                    _type: "_doc".to_string(),
+                                    _id: op.id.clone(),
+                                    _version: Some(meta.version),
+                                    result: Some(
+                                        if existed { "updated" } else { "created" }.to_string(),
+                                    ),
+                                    _seq_no: Some(meta.seq_no),
+                                    _primary_term: Some(meta.primary_term),
+                                    status: if existed { 200 } else { 201 },
+                                    error: None,
+                                },
+                                false,
+                            ),
+                            Err(e) => error_item(&concrete_name, &op.id, e),
+                        }
+                    }
+                    Err(e) => error_item(&concrete_name, &op.id, e),
+                },
+                PreparedOp::Create(doc_res, raw_line) => match doc_res {
+                    Ok((doc, vectors)) => {
+                        let stage = if stage_raw_on_uncommitted {
+                            std::str::from_utf8(raw_line).ok()
+                        } else {
+                            None
+                        };
+                        match ctx.create_prebuilt(&op.id, doc, &vectors, stage) {
+                            Ok(meta) => (
+                                BulkItemResult {
+                                    _index: concrete_name.clone(),
+                                    _type: "_doc".to_string(),
+                                    _id: op.id.clone(),
+                                    _version: Some(meta.version),
+                                    result: Some("created".to_string()),
+                                    _seq_no: Some(meta.seq_no),
+                                    _primary_term: Some(meta.primary_term),
+                                    status: 201,
+                                    error: None,
+                                },
+                                false,
+                            ),
+                            Err(e) => error_item(&concrete_name, &op.id, e),
+                        }
+                    }
+                    Err(e) => error_item(&concrete_name, &op.id, e),
+                },
+                PreparedOp::Update { doc, doc_as_upsert } => match ctx.get_current_doc(&op.id) {
+                    Ok(Some(mut existing)) => {
+                        merge_json_objects(&mut existing, doc);
+                        match ctx.upsert(&op.id, &existing) {
+                            Ok((_, meta)) => (
+                                BulkItemResult {
+                                    _index: concrete_name.clone(),
+                                    _type: "_doc".to_string(),
+                                    _id: op.id.clone(),
+                                    _version: Some(meta.version),
+                                    result: Some("updated".to_string()),
+                                    _seq_no: Some(meta.seq_no),
+                                    _primary_term: Some(meta.primary_term),
+                                    status: 200,
+                                    error: None,
+                                },
+                                false,
+                            ),
+                            Err(e) => error_item(&concrete_name, &op.id, e),
+                        }
+                    }
+                    Ok(None) if doc_as_upsert => match ctx.upsert(&op.id, doc) {
+                        Ok((_, meta)) => (
+                            BulkItemResult {
+                                _index: concrete_name.clone(),
+                                _type: "_doc".to_string(),
+                                _id: op.id.clone(),
+                                _version: Some(meta.version),
+                                result: Some("created".to_string()),
+                                _seq_no: Some(meta.seq_no),
+                                _primary_term: Some(meta.primary_term),
+                                status: 201,
+                                error: None,
+                            },
+                            false,
+                        ),
+                        Err(e) => error_item(&concrete_name, &op.id, e),
+                    },
+                    Ok(None) => (
+                        BulkItemResult {
+                            _index: concrete_name.clone(),
+                            _type: "_doc".to_string(),
+                            _id: op.id.clone(),
+                            _version: None,
+                            result: None,
+                            _seq_no: None,
+                            _primary_term: None,
+                            status: 404,
+                            error: Some(ErrorBody {
+                                error_type: "document_missing_exception".to_string(),
+                                reason: format!("[{}]: document missing", op.id),
+                            }),
+                        },
+                        true,
+                    ),
+                    Err(e) => error_item(&concrete_name, &op.id, e),
+                },
+                PreparedOp::Delete => match ctx.delete(&op.id) {
+                    Ok((existed, meta)) => (
+                        BulkItemResult {
+                            _index: concrete_name.clone(),
+                            _type: "_doc".to_string(),
+                            _id: op.id.clone(),
+                            _version: Some(meta.version),
+                            result: Some(
+                                if existed { "deleted" } else { "not_found" }.to_string(),
+                            ),
+                            _seq_no: Some(meta.seq_no),
+                            _primary_term: Some(meta.primary_term),
+                            status: if existed { 200 } else { 404 },
+                            error: None,
+                        },
+                        false,
+                    ),
+                    Err(e) => error_item(&concrete_name, &op.id, e),
+                },
+            };
+            outcomes.push((pos, op.kind.action_name(), item, failed));
+        }
+        outcomes
+    })?;
+
+    for (pos, action_name, item, failed) in batch_outcomes {
+        if failed {
+            has_errors = true;
+        }
+        results[pos] = Some(wrap_bulk_item(action_name, item));
+    }
+
+    Ok(BulkResponse {
+        took: start.elapsed().as_millis() as u64,
+        errors: has_errors,
+        items: results.into_iter().flatten().collect(),
+    })
+}
+
 #[inline]
 fn prepare_single_op<'a>(
     op: &'a BulkOperation<'a>,

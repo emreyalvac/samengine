@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::api::bulk::execute_bulk;
 use crate::api::http::{ApiRequest, ApiResponse};
 use crate::api::kibana::convert_total_hits_to_int;
+use crate::cluster::topology::DurabilityLevel;
 use crate::dsl::{
     empty_search_response, execute_multi_search, execute_search_compact_json, parse_search_request,
 };
@@ -27,6 +28,12 @@ struct WriteQueryParams {
     #[serde(default)]
     op_type: Option<String>,
     #[serde(default)]
+    routing: Option<String>,
+    #[serde(default)]
+    durability: Option<String>,
+    #[serde(default)]
+    replication: Option<String>,
+    #[serde(default)]
     if_seq_no: Option<u64>,
     #[serde(default)]
     if_primary_term: Option<u64>,
@@ -43,6 +50,13 @@ impl WriteQueryParams {
         req.query
             .and_then(|q| serde_urlencoded::from_str(q).ok())
             .unwrap_or_default()
+    }
+
+    fn durability_override(&self) -> EngineResult<Option<DurabilityLevel>> {
+        match self.durability.as_deref().or(self.replication.as_deref()) {
+            Some(raw) => Ok(Some(DurabilityLevel::parse_str(raw)?)),
+            None => Ok(None),
+        }
     }
 
     fn should_refresh(&self) -> EngineResult<bool> {
@@ -107,7 +121,11 @@ pub fn root_info(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 pub fn create_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default().to_string();
     let create_req: CreateIndexRequest = parse_optional_json(req.body)?;
-    req.engine.create_index(&index, create_req)?;
+    if let Some(cluster) = req.cluster {
+        cluster.create_index(&index, create_req)?;
+    } else {
+        req.engine.create_index(&index, create_req)?;
+    }
     Ok(req.json_ok(&CreateIndexResponse {
         acknowledged: true,
         shards_acknowledged: true,
@@ -118,7 +136,11 @@ pub fn create_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 /// `DELETE /{index}`
 pub fn delete_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
-    req.engine.delete_index(index)?;
+    if let Some(cluster) = req.cluster {
+        cluster.delete_index(index)?;
+    } else {
+        req.engine.delete_index(index)?;
+    }
     Ok(req.json_ok(&AcknowledgedResponse { acknowledged: true }))
 }
 
@@ -145,6 +167,27 @@ fn upsert_doc_inner(
     let params = WriteQueryParams::from_req(req);
     let refresh = params.should_refresh()?;
     let source = parse_required_json_value(req.body)?;
+
+    if let Some(cluster) = req.cluster {
+        let durability = params.durability_override()?;
+        let raw_source =
+            serde_json::to_string(&source).map_err(|e| EngineError::Internal(e.to_string()))?;
+        let is_create = force_create || params.op_type.as_deref() == Some("create");
+        let (status_u16, resp) = cluster.upsert_or_create_doc(
+            index,
+            &id,
+            params.routing.as_deref(),
+            &source,
+            &raw_source,
+            is_create,
+            refresh,
+            params.concurrency_check(),
+            durability,
+        )?;
+        let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
+        return Ok(req.json_status(status, &resp));
+    }
+
     let runtime = req.engine.get_or_init_runtime(index, &source)?;
     let concrete_name = runtime.name.clone();
 
@@ -398,13 +441,93 @@ fn build_source_filter_from_params(
 pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
     let id = req.param("id").unwrap_or_default();
-    let candidates = req.engine.get_indices_for_lookup(index)?;
     let params = WriteQueryParams::from_req(req);
     let source_filter = build_source_filter_from_params(
         params._source.as_deref(),
         params._source_includes.as_deref(),
         params._source_excludes.as_deref(),
     );
+
+    if let Some(cluster) = req.cluster {
+        let has_source_filter = !matches!(source_filter, crate::dsl::SourceFilter::All);
+        let (concrete_name, hit) =
+            cluster.get_doc_raw_with_meta(index, id, params.routing.as_deref())?;
+        // Zero-Value raw `_source` splice fast path for compact responses (`?pretty=false`)
+        if !req.pretty && !has_source_filter {
+            let mut ibuf = itoa::Buffer::new();
+            return match hit {
+                Some((raw_opt, meta)) => {
+                    let extra = raw_opt.as_ref().map_or(0, |s| s.len() + 12);
+                    let mut out = Vec::with_capacity(140 + concrete_name.len() + id.len() + extra);
+                    out.extend_from_slice(b"{\"_index\":");
+                    crate::dsl::write_json_str(&mut out, &concrete_name);
+                    out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
+                    crate::dsl::write_json_str(&mut out, id);
+                    out.extend_from_slice(b",\"_version\":");
+                    out.extend_from_slice(ibuf.format(meta.version).as_bytes());
+                    out.extend_from_slice(b",\"_seq_no\":");
+                    out.extend_from_slice(ibuf.format(meta.seq_no).as_bytes());
+                    out.extend_from_slice(b",\"_primary_term\":");
+                    out.extend_from_slice(ibuf.format(meta.primary_term).as_bytes());
+                    out.extend_from_slice(b",\"found\":true");
+                    if let Some(raw) = raw_opt {
+                        out.extend_from_slice(b",\"_source\":");
+                        out.extend_from_slice(raw.trim().as_bytes());
+                    }
+                    out.push(b'}');
+                    Ok(ApiResponse::raw_json(StatusCode::OK, out))
+                }
+                None => {
+                    let mut out = Vec::with_capacity(96 + concrete_name.len() + id.len());
+                    out.extend_from_slice(b"{\"_index\":");
+                    crate::dsl::write_json_str(&mut out, &concrete_name);
+                    out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
+                    crate::dsl::write_json_str(&mut out, id);
+                    out.extend_from_slice(b",\"found\":false}");
+                    Ok(ApiResponse::raw_json(StatusCode::NOT_FOUND, out))
+                }
+            };
+        }
+        return match hit {
+            Some((raw_opt, meta)) => {
+                let parsed_opt = match raw_opt {
+                    Some(raw) => {
+                        let v: Value = simd::parse_json_str(&raw)?;
+                        source_filter.apply(v)
+                    }
+                    None => None,
+                };
+                Ok(req.json_status(
+                    StatusCode::OK,
+                    &GetDocResponse {
+                        _index: concrete_name,
+                        _type: "_doc".to_string(),
+                        _id: id.to_string(),
+                        _version: Some(meta.version),
+                        _seq_no: Some(meta.seq_no),
+                        _primary_term: Some(meta.primary_term),
+                        found: true,
+                        _source: parsed_opt,
+                    },
+                ))
+            }
+            None => Ok(req.json_status(
+                StatusCode::NOT_FOUND,
+                &GetDocResponse {
+                    _index: concrete_name,
+                    _type: "_doc".to_string(),
+                    _id: id.to_string(),
+                    _version: None,
+                    _seq_no: None,
+                    _primary_term: None,
+                    found: false,
+                    _source: None,
+                },
+            )),
+        };
+    }
+
+    let candidates = req.engine.get_indices_for_lookup(index)?;
     let has_source_filter = !matches!(source_filter, crate::dsl::SourceFilter::All);
 
     // Fast path for compact responses (`?pretty=false`) without `_source` projection:
@@ -500,6 +623,18 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 pub fn head_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
     let id = req.param("id").unwrap_or_default();
+    if let Some(cluster) = req.cluster {
+        let params = WriteQueryParams::from_req(req);
+        let exists = cluster
+            .get_doc_raw_with_meta(index, id, params.routing.as_deref())
+            .ok()
+            .is_some_and(|(_, hit)| hit.is_some());
+        return Ok(ApiResponse::empty(if exists {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        }));
+    }
     let Ok(candidates) = req.engine.get_indices_for_lookup(index) else {
         return Ok(ApiResponse::empty(StatusCode::NOT_FOUND));
     };
@@ -546,6 +681,14 @@ pub fn delete_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let params = WriteQueryParams::from_req(req);
     let refresh = params.should_refresh()?;
 
+    if let Some(cluster) = req.cluster {
+        let durability = params.durability_override()?;
+        let (status_u16, resp) =
+            cluster.delete_doc(index, &id, params.routing.as_deref(), refresh, durability)?;
+        let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
+        return Ok(req.json_status(status, &resp));
+    }
+
     let managed = req.engine.get_index(index)?;
     let concrete_name = managed.name.clone();
     let (deleted, meta) = match managed.runtime_if_ready()? {
@@ -584,6 +727,10 @@ pub fn delete_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 /// `POST /{index}/_refresh` and `GET /{index}/_refresh`
 pub fn refresh_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
+    if let Some(cluster) = req.cluster {
+        let shards = cluster.refresh_indices(index)?;
+        return Ok(req.json_ok(&RefreshResponse { _shards: shards }));
+    }
     req.engine.refresh_index(index)?;
     Ok(req.json_ok(&RefreshResponse {
         _shards: ShardsInfo::single_ok(),
@@ -613,6 +760,10 @@ fn parse_max_num_segments(req: &ApiRequest<'_>) -> EngineResult<usize> {
 pub fn force_merge_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
     let max_segments = parse_max_num_segments(req)?;
+    if let Some(cluster) = req.cluster {
+        let shards = cluster.force_merge_indices(index, max_segments)?;
+        return Ok(req.json_ok(&RefreshResponse { _shards: shards }));
+    }
     let merged = req.engine.force_merge_index(index, max_segments)?.max(1);
     Ok(req.json_ok(&RefreshResponse {
         _shards: ShardsInfo {
@@ -652,6 +803,17 @@ fn parse_bulk_refresh(req: &ApiRequest<'_>) -> EngineResult<bool> {
 pub fn bulk_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let index = req.param("index").unwrap_or_default();
     let commit = parse_bulk_refresh(req)?;
+    if let Some(cluster) = req.cluster {
+        let durability = match req
+            .query_param("durability")
+            .or_else(|| req.query_param("replication"))
+        {
+            Some(raw) => Some(DurabilityLevel::parse_str(&raw)?),
+            None => None,
+        };
+        let resp = cluster.execute_bulk(Some(index), req.body, commit, durability)?;
+        return Ok(req.json_ok(&resp));
+    }
     let resp = execute_bulk(req.engine, Some(index), req.body, commit)?;
     Ok(req.json_ok(&resp))
 }
@@ -659,6 +821,17 @@ pub fn bulk_index(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 /// `POST /_bulk`
 pub fn bulk_global(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
     let commit = parse_bulk_refresh(req)?;
+    if let Some(cluster) = req.cluster {
+        let durability = match req
+            .query_param("durability")
+            .or_else(|| req.query_param("replication"))
+        {
+            Some(raw) => Some(DurabilityLevel::parse_str(&raw)?),
+            None => None,
+        };
+        let resp = cluster.execute_bulk(None, req.body, commit, durability)?;
+        return Ok(req.json_ok(&resp));
+    }
     let resp = execute_bulk(req.engine, None, req.body, commit)?;
     Ok(req.json_ok(&resp))
 }
@@ -824,6 +997,18 @@ pub fn execute_cached_search_response(
     } else {
         None
     };
+
+    if let Some(cluster) = req.cluster {
+        let body_val: Option<Value> = if body_is_empty {
+            uri_body_val
+        } else {
+            Some(simd::parse_json_value(req.body)?)
+        };
+        let parsed_req = parse_search_request(body_val.as_ref())?;
+        let resp = cluster.search(pattern, body_val.as_ref(), &parsed_req)?;
+        let bytes = serialize_search_response(&resp, req.pretty, total_as_int)?;
+        return Ok(ApiResponse::raw_json(StatusCode::OK, bytes));
+    }
     let uri_key_bytes: Option<Vec<u8>> = uri_body_val
         .as_ref()
         .and_then(|v| serde_json::to_vec(v).ok());

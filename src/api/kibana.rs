@@ -54,6 +54,53 @@ pub fn get_nodes(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 }
 
 pub fn cluster_health(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    if let Some(cluster) = req.cluster {
+        let nodes = cluster.all_nodes();
+        let alive_nodes = nodes.iter().filter(|n| n.alive).count();
+        let indices = match req.param("index") {
+            Some(pat) => cluster.resolve_active_indices(pat).unwrap_or_default(),
+            None => cluster.active_indices(),
+        };
+        let mut active_primary = 0u32;
+        let mut active_total = 0u32;
+        let mut unassigned = 0u32;
+        for meta in &indices {
+            let assigns = cluster.shard_assignments(meta);
+            active_primary += assigns.len() as u32;
+            for a in &assigns {
+                active_total += 1 + a.replicas.len() as u32;
+                let expected_reps = meta.number_of_replicas as usize;
+                if a.replicas.len() < expected_reps {
+                    unassigned += (expected_reps - a.replicas.len()) as u32;
+                }
+            }
+        }
+        let status = if unassigned > 0 { "yellow" } else { "green" };
+        let pct = if active_total + unassigned == 0 {
+            100.0
+        } else {
+            (active_total as f64 / (active_total + unassigned) as f64) * 100.0
+        };
+        return Ok(req.json_ok(&json!({
+            "cluster_name": req.engine.config.cluster_name,
+            "status": status,
+            "timed_out": false,
+            "number_of_nodes": alive_nodes,
+            "number_of_data_nodes": alive_nodes,
+            "active_primary_shards": active_primary,
+            "active_shards": active_total,
+            "relocating_shards": 0,
+            "initializing_shards": 0,
+            "unassigned_shards": unassigned,
+            "delayed_unassigned_shards": 0,
+            "number_of_pending_tasks": 0,
+            "number_of_in_flight_fetch": 0,
+            "task_max_waiting_in_queue_millis": 0,
+            "active_shards_percent_as_number": pct,
+            "replication": cluster.replicator.stats.snapshot()
+        })));
+    }
+
     let shard_count = match req.param("index") {
         Some(pat) => req
             .engine
@@ -851,6 +898,15 @@ pub fn execute_pattern_search(
 // --- Count (`_count`) ---
 
 pub fn count_handler(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
+    if let Some(cluster) = req.cluster {
+        let pattern = req.param("index").unwrap_or("*");
+        let (total, shards) = cluster.count(pattern, req.body)?;
+        return Ok(req.json_ok(&json!({
+            "count": total,
+            "_shards": shards
+        })));
+    }
+
     let body_val = if req.body.is_empty() || simd::is_all_ascii_whitespace(req.body) {
         None
     } else {

@@ -4,12 +4,14 @@ use std::sync::Arc;
 use http::{Method, StatusCode};
 use serde::Serialize;
 
+use crate::cluster::ClusterCoordinator;
 use crate::engine::Engine;
 use crate::error::EngineError;
 
 /// Zero-framework HTTP request context handed directly to route handlers.
 pub struct ApiRequest<'a> {
     pub engine: &'a Arc<Engine>,
+    pub cluster: Option<&'a ClusterCoordinator>,
     pub method: Method,
     pub path: &'a str,
     pub query: Option<&'a str>,
@@ -66,6 +68,7 @@ impl<'a> ApiRequest<'a> {
 pub struct RequestHeaders<'a> {
     pub authorization: Option<&'a str>,
     pub x_api_key: Option<&'a str>,
+    pub x_cluster_secret: Option<&'a str>,
 }
 
 /// Minimal HTTP/1.1 response ready to serialize directly into a socket write buffer.

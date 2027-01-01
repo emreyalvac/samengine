@@ -887,6 +887,80 @@ impl IndexRuntime {
         self.vectors.compact();
         Ok(())
     }
+
+    /// Exports a paginated slice of live `(doc_id, raw_source_json)` pairs from committed
+    /// segments overlaid with uncommitted writes/deletes. Used by cluster shard rebalancing.
+    pub fn export_docs_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> EngineResult<(Vec<(String, String)>, bool)> {
+        let Some(sf) = self.handles.source_field else {
+            return Ok((Vec::new(), false));
+        };
+        let snap = if self.dirty.load(Ordering::Acquire) {
+            self.uncommitted_snapshot()?
+        } else {
+            Vec::new()
+        };
+        let shadowed: std::collections::HashSet<&str> =
+            snap.iter().map(|(id, _)| id.as_str()).collect();
+
+        let searcher = self.searcher();
+        let mut out = Vec::with_capacity(limit.min(4096));
+        let mut seen = 0usize;
+        let mut has_more = false;
+
+        'outer: for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
+            let store_reader = seg_reader
+                .get_store_reader(16)
+                .map_err(|e| EngineError::Internal(e.to_string()))?;
+            for doc_id in 0..seg_reader.max_doc() {
+                if seg_reader.is_deleted(doc_id) {
+                    continue;
+                }
+                let doc: TantivyDocument = store_reader.get(doc_id)?;
+                let Some(id) = doc.get_first(self.handles.id_field).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if shadowed.contains(id) {
+                    continue;
+                }
+                let Some(raw) = doc.get_first(sf).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if seen >= offset {
+                    if out.len() < limit {
+                        out.push((id.to_string(), raw.to_string()));
+                    } else {
+                        has_more = true;
+                        break 'outer;
+                    }
+                }
+                seen += 1;
+                let _ = seg_ord;
+            }
+        }
+
+        if !has_more {
+            for (id, raw_opt) in snap {
+                let Some(raw) = raw_opt else {
+                    continue;
+                };
+                if seen >= offset {
+                    if out.len() < limit {
+                        out.push((id, raw));
+                    } else {
+                        has_more = true;
+                        break;
+                    }
+                }
+                seen += 1;
+            }
+        }
+
+        Ok((out, has_more))
+    }
 }
 
 pub struct BulkWriterContext<'a> {

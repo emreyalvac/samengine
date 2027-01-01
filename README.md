@@ -18,6 +18,13 @@ Environment variables:
 - `SAM_WORKERS` — thread-per-core `monoio` worker count with `SO_REUSEPORT` (default: available CPU cores)
 - `SAM_REFRESH_INTERVAL_MS` — background commit/reload interval for dirty indices in milliseconds; `0` disables auto-refresh (default `1000`)
 - `SAM_SEARCHABLE_WRITE_BUFFER` — make uncommitted writes immediately visible in `_search`, `_count`, `aggs`, and filtered `knn` before `_refresh` with zero overhead on clean indices (default `true`; set to `false` or `0` for classic NRT)
+- `SAM_PEERS` — optional comma-separated peer addresses (`host:port`) to enable multi-pod distributed sharding & replication (omit for standalone zero-overhead mode)
+- `SAM_DISCOVERY_DNS` — optional Kubernetes Headless Service DNS (`svc.ns.svc.cluster.local:9200`) for automatic pod discovery
+- `SAM_NODE_ID` / `SAM_ADVERTISE_ADDR` — node identifier and peer-reachable address in cluster mode
+- `SAM_DEFAULT_REPLICATION_MODE` (or `SAM_DEFAULT_DURABILITY`) — default write durability across replicas: `none`/`async` (Couchbase-style fire-and-forget mini-batch replication), `majority`/`quorum`, or `all`/`sync` (default `all`; overridable per index via `settings.replication_mode` or per request via `?durability=none|majority|all`)
+- `SAM_CLUSTER_SECRET` — optional shared secret header (`X-Sam-Cluster-Secret`) protecting internal `/_internal/*` peer RPCs
+- `SAM_HEARTBEAT_INTERVAL_MS` / `SAM_PEER_TIMEOUT_MS` / `SAM_REBALANCE_DELAY_MS` — cluster health & throttled rebalance timing (defaults `500` / `2500` / `1200` ms)
+- `SAM_ASYNC_REPL_FLUSH_MS` / `SAM_ASYNC_REPL_BATCH_SIZE` — async mini-batch replicator flush interval & batch threshold (defaults `2` ms / `128` ops)
 - `SAM_WRITER_HEAP_BYTES` — per-index Tantivy `IndexWriter` heap budget in bytes, minimum 15 MB (default `15000000`)
 - `SAM_QUERY_CACHE_MAX_ENTRIES` — maximum cached search responses across all shards; `0` disables the query cache (default `1024`)
 - `SAM_API_KEY` — optional comma-separated API keys (accepted via `Authorization: ApiKey <key>`, `Authorization: Bearer <key>`, or `X-API-Key: <key>`)
@@ -89,6 +96,81 @@ curl -X POST http://127.0.0.1:9200/products/_search \
   }'
 ```
 
+## Multi-pod cluster mode (sharding, replication & durability)
+
+When `SAM_PEERS` (or `SAM_DISCOVERY_DNS` for Kubernetes Headless Services) is unset, `sam_engine` runs in standalone mode with zero cluster overhead. Setting either variable enables distributed sharding, replication, scatter-gather search, and throttled rebalancing across pods.
+
+Start a 3-pod cluster locally:
+
+```bash
+# Pod 1
+SAM_NODE_ID=pod-1 SAM_BIND_ADDR=127.0.0.1:9201 SAM_PEERS=127.0.0.1:9202,127.0.0.1:9203 ./target/release/sam_engine
+
+# Pod 2
+SAM_NODE_ID=pod-2 SAM_BIND_ADDR=127.0.0.1:9202 SAM_PEERS=127.0.0.1:9201,127.0.0.1:9203 ./target/release/sam_engine
+
+# Pod 3
+SAM_NODE_ID=pod-3 SAM_BIND_ADDR=127.0.0.1:9203 SAM_PEERS=127.0.0.1:9201,127.0.0.1:9202 ./target/release/sam_engine
+```
+
+For Kubernetes, point every pod at a Headless Service instead of listing static IPs:
+
+```bash
+SAM_NODE_ID=$POD_NAME \
+SAM_ADVERTISE_ADDR=$POD_IP:9200 \
+SAM_DISCOVERY_DNS=sam-headless.default.svc.cluster.local:9200 \
+./sam_engine
+```
+
+Create a sharded and replicated index on any pod (metadata is synced to all peers automatically):
+
+```bash
+curl -X PUT http://127.0.0.1:9201/orders \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "settings": {
+      "number_of_shards": 3,
+      "number_of_replicas": 1,
+      "replication_mode": "none"
+    },
+    "mappings": {
+      "properties": {
+        "title": { "type": "text" },
+        "category": { "type": "keyword" },
+        "price": { "type": "double" }
+      }
+    }
+  }'
+```
+
+- **Shards (`number_of_shards`)** split the dataset horizontally across pods via `hash(routing_or_id) % number_of_shards` so RAM and query CPU scale out.
+- **Replicas (`number_of_replicas`)** keep redundant copies of each shard on distinct pods for failover and local read affinity. Both primary and replica copies serve reads (`GET _doc`, `_search`, `_count`), always preferring a local copy on the receiving pod before going over the network.
+- **Rebalancing:** When pods join or leave, heartbeat gossip (`/_internal/ping`) propagates index metadata and streams affected shards in throttled chunks (`/_internal/shard/.../_export`). Old copies are only reclaimed after the new primary confirms sync. Inspect live placement via `GET /_cluster/topology` or trigger an immediate pass via `POST /_cluster/rebalance`.
+
+### Durability / replication modes
+
+Unlike Elasticsearch (which only replicates synchronously), write durability can be configured globally (`SAM_DEFAULT_REPLICATION_MODE`), per index (`settings.replication_mode`), or overridden per request via `?durability=none|majority|all` (aliases: `?replication=async|quorum|sync`):
+
+| Mode | Query param | Ack guarantee | Replication behavior | Tradeoff |
+|---|---|---|---|---|
+| **Async** *(Couchbase `None`)* | `?durability=none` | Primary only | Primary returns immediately; background queue flushes mini-batches (`2 ms` / `128 ops`) to replicas | Lowest write latency (no replica RTT); last ~2 ms of in-flight writes can be lost if primary crashes before flush |
+| **Quorum** | `?durability=majority` | Majority (`(1 + replicas) / 2 + 1`) | Parallel replica fan-out; returns once a majority acks | Survives single-pod failure without stalling on a slow minority replica (`replicas >= 2`) |
+| **Sync** *(ES default)* | `?durability=all` | Primary + all active replicas | Parallel replica fan-out; waits for every active replica | Zero replication lag and zero data loss on pod crash; latency bound by slowest replica RTT |
+
+Example per-request overrides on the same index:
+
+```bash
+# Fire-and-forget async mini-batch replication (primary writes and returns immediately)
+curl -X PUT 'http://127.0.0.1:9201/orders/_doc/evt-1?durability=none' \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Page view","category":"events","price":0}'
+
+# Strict synchronous replication across all replicas for critical writes
+curl -X PUT 'http://127.0.0.1:9201/orders/_doc/ord-99?durability=all' \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Paid order","category":"orders","price":249.99}'
+```
+
 ## Connecting Kibana OSS 7.10.2
 
 Bind `sam_engine` to `0.0.0.0:9200` so containers can reach the host, then bring up Kibana using the included [docker-compose.yml](docker-compose.yml):
@@ -107,7 +189,7 @@ Kibana will be available at `http://localhost:5601`. On startup it creates `.kib
 - Core: `GET /`, `PUT/GET/HEAD/DELETE /{index}`, `POST/GET /{index}/_refresh`, `POST/GET /_refresh`, `POST /{index}/_forcemerge`, `POST /_forcemerge`
 - Documents: `PUT/POST /{index}/_doc/{id}`, `POST /{index}/_doc`, `GET/HEAD/DELETE /{index}/_doc/{id}`, `GET /{index}/_doc/{id}/_source`, `PUT/POST /{index}/_create/{id}`, `POST /{index}/_update/{id}`, `POST /_mget`, `POST /{index}/_mget`
 - Bulk & Search: `POST /{index}/_bulk`, `POST /_bulk`, `POST/GET /{index}/_search`, `POST/GET /_search`, `POST /_msearch`, `POST /{index}/_msearch`, `POST/GET /{index}/_count`, `POST/GET /_count`, `POST /{index}/_delete_by_query`, `POST /_reindex`
-- Observability & Metadata: `GET /_metrics` (Prometheus text exposition), `/_nodes`, `/_cluster/{health,settings,state,stats}`, `/_aliases`, `/_alias`, `/{index}/_alias`, `/{index}/_mapping`, `/{index}/_settings`, `/_template`, `/_index_template`, `/_field_caps`, `/{index}/_field_caps`, `/_cat/{indices,templates,aliases,health}`
+- Observability & Metadata: `GET /_metrics` (Prometheus text exposition), `/_nodes`, `/_cluster/{health,settings,state,stats,topology}`, `POST /_cluster/rebalance`, `/_aliases`, `/_alias`, `/{index}/_alias`, `/{index}/_mapping`, `/{index}/_settings`, `/_template`, `/_index_template`, `/_field_caps`, `/{index}/_field_caps`, `/_cat/{indices,templates,aliases,health}`
 
 ### Mapping types
 
@@ -125,7 +207,7 @@ Unsupported query types, unknown fields on user indices, or sorting/aggregating 
 
 ### Not implemented
 
-- Distributed sharding / replication
+- Raft consensus / cross-datacenter WAN replication (cluster metadata currently uses deterministic hash placement + heartbeat gossip)
 - Painless scripting (`script_fields` with scripts)
 - True Lucene block-join `nested` / `has_child` / `has_parent`
 - Additional query types: `fuzzy`, `regexp`
@@ -145,6 +227,8 @@ Unsupported query types, unknown fields on user indices, or sorting/aggregating 
 
 **Concurrency, commits & searchable write buffer.** The index registry is behind `Arc<RwLock<HashMap<...>>>`. Search and `GET _doc` paths never acquire the `IndexWriter` mutex: `IndexReader` runs with `ReloadPolicy::Manual` for lock-free MVCC reads. Uncommitted single-document writes (`PUT/POST _doc`, `_create`, `_update`, `DELETE _doc`) and moderate `_bulk?refresh=false` batches are staged in a per-index in-memory write buffer that makes them immediately visible to `GET _doc`, `_search`, `_count`, `aggs`, and filtered `knn` (0 ms visibility latency) without forcing Tantivy commits. Committed segments exclude shadowed/deleted `_id`s via `MustNot(TermSetQuery)` while matching uncommitted documents are evaluated directly in RAM and merged in exact sort/score order. When an index is clean (`dirty == false`), the write-buffer overlay is skipped via a single atomic load (0 ns overhead). Streaming bulk loads above the buffer threshold stay flat in RAM and become searchable on `_refresh` or the background `monoio` timer tick. Set `SAM_SEARCHABLE_WRITE_BUFFER=false` to disable real-time search overlay.
 
+**Multi-pod sharding, durability replication & rebalancing.** When `SAM_PEERS` or `SAM_DISCOVERY_DNS` is configured, `ClusterCoordinator` ([src/cluster/mod.rs](src/cluster/mod.rs)) enables distributed multi-pod mode; when unset, standalone mode skips cluster routing completely (0 ns overhead). Each index accepts `settings.number_of_shards`, `settings.number_of_replicas`, and `settings.replication_mode` (`none`/`majority`/`all`). Documents route deterministically via `hash(routing_or_id) % number_of_shards`, reads prefer local primary/replica copies with zero network hops, and `_search`/`_count`/`aggs`/`knn` scatter-gather in parallel across shard owners with exact global sorting, pagination, and weighted aggregation merging. Writes support Couchbase-style `?durability=none` (`async` mini-batch background replication with sub-millisecond primary response), `?durability=majority` (`quorum`), and `?durability=all` (`sync`). When pods join or leave, heartbeat gossip syncs index metadata and streams affected shards in throttled chunks before reclaiming stale copies.
+
 ## Layout
 
 ```text
@@ -153,6 +237,12 @@ src/
 ├── lib.rs
 ├── simd.rs            # AArch64 NEON / x86_64 SSE2 (dot/L2/string/stats) + simd-json + memchr
 ├── vector/mod.rs      # contiguous SIMD HNSW + exact-scan dense_vector index
+├── cluster/
+│   ├── mod.rs         # ClusterCoordinator, heartbeat gossip, routing & throttled shard rebalance
+│   ├── topology.rs    # DurabilityLevel (none/majority/all), ClusterConfig, deterministic placement
+│   ├── transport.rs   # pooled HTTP/1.1 keep-alive inter-pod RPC client
+│   ├── replicator.rs  # async mini-batch queue + parallel quorum/sync fan-out
+│   └── scatter.rs     # distributed _search hit sorting & weighted aggregation merger
 ├── error.rs           # ES-formatted HTTP error mapping
 ├── models/mod.rs      # request/response DTOs
 ├── mapping/mod.rs     # ES mapping -> Tantivy schema & JSON conversion
@@ -176,6 +266,7 @@ src/
     ├── server.rs      # monoio (io_uring/kqueue) + httparse HTTP/1.1 loop
     ├── http.rs        # zero-framework ApiRequest / ApiResponse & framing
     ├── handlers.rs    # core CRUD, refresh, forcemerge, cached search endpoints
+    ├── cluster_api.rs # internal /_internal/* shard RPCs, /_cluster/topology & /_cluster/rebalance
     ├── bulk.rs        # SIMD NDJSON parser & single-commit bulk execution
     └── kibana.rs      # cluster, alias, template, _field_caps, _msearch, _mget
 ```
@@ -194,6 +285,18 @@ Measured on Apple M4 (10 cores / 1000% CPU max, 16 GB RAM), `--release` build (`
 | **Heavy aggregations (cached)** (same aggs, `QueryCache` enabled, 16 conns, 10s) | **127,634 req/s** | 0.10 ms | 0.24 ms | 0.51 ms | 453% / 496% | 2,104 MB / 2,104 MB | 0% |
 | **Point lookup** (`GET /bench/_doc/9500000`, 128 conns, 10s) | **159,933 req/s** | 0.63 ms | 1.67 ms | 3.38 ms | 674% / 934% | 1,984 MB / 1,966 MB | 0% |
 | **Mixed read + write storm** (32 uncached `_search` readers + 8 `PUT _doc` writers + `_refresh`/1s, 10s) | **297.1 read/s** + **12,391 upserts** | 103.5 ms | 147.4 ms | 171.5 ms | 824% / 969% | 2,012 MB / 2,012 MB | 0% |
+
+### Cluster scaling: 1 Pod vs 3 Pods (`doc_count`: 600,000, uncached)
+
+Measured on the same Apple M4 (`--release`, `SAM_WORKERS=3` per pod, `SAM_QUERY_CACHE_MAX_ENTRIES=0`, `?pretty=false`, 18 total concurrent connections distributed evenly across pods):
+
+| Workload (`600,000` docs, uncached) | 1 Pod Standalone (`1s/0r`) | 3 Pods Sharded (`3s/0r`) | 3 Pods HA (`3s/1r`) |
+|---|---:|---:|---:|
+| **Point lookup** (`GET _doc`) | 137,037 req/s (`p50: 0.11 ms`) | 84,447 req/s (`p50: 0.21 ms`) | **129,748 req/s (`p50: 0.13 ms`)** |
+| **Full-text + filter + sort** | 14,643 req/s (`p50: 1.21 ms`, `p99: 1.66 ms`) | 11,304 req/s (`p50: 1.42 ms`, `p99: 4.91 ms`) | **14,785 req/s (`p50: 1.01 ms`, `p99: 4.76 ms`)** |
+| **Heavy aggregations** (`terms` + nested `avg`/`max`/`sum`) | 2,796 req/s (`p50: 6.31 ms`, `p99: 7.75 ms`) | 3,502 req/s (`p50: 4.66 ms`, `p99: 14.6 ms`) | **4,354 req/s (`p50: 3.27 ms`, `p99: 19.8 ms`)** |
+| **RSS per pod** | 560 MB | **409–429 MB / pod** | 675–723 MB / pod |
+| **Single-doc writes (2 pods, `2s/1r`, loopback)** | — | — | `durability=none`: **11,457/s (`p50: 0.074 ms`)** vs `all`: 7,222/s (`p50: 0.140 ms`) |
 
 ## Adding persistence (WAL + snapshots / MmapDirectory)
 

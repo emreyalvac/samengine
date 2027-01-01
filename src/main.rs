@@ -7,6 +7,8 @@ use tracing_subscriber::EnvFilter;
 use sam_engine::api::auth::AuthConfig;
 use sam_engine::api::server::run_multicore_server;
 use sam_engine::api::ApiRouter;
+use sam_engine::cluster::topology::ClusterConfig;
+use sam_engine::cluster::ClusterCoordinator;
 use sam_engine::engine::{Engine, EngineConfig};
 
 #[global_allocator]
@@ -69,8 +71,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let auth = AuthConfig::from_env();
+    let node_name = config.node_name.clone();
     let engine = Engine::new_in_memory(config);
-    let router = ApiRouter::with_auth(engine, auth);
+    let cluster = ClusterConfig::from_env(&node_name, bind_addr)
+        .map(|cfg| ClusterCoordinator::start(std::sync::Arc::clone(&engine), cfg));
+    let router = ApiRouter::with_auth_and_cluster(engine, auth, cluster);
 
     run_multicore_server(bind_addr, router, workers)?;
     Ok(())

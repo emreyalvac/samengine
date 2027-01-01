@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod bulk;
+pub mod cluster_api;
 pub mod compression;
 pub mod handlers;
 pub mod http;
@@ -17,6 +18,7 @@ use tracing::{debug, warn};
 use crate::api::auth::AuthConfig;
 use crate::api::http::{percent_decode, ApiRequest, ApiResponse, RequestHeaders};
 use crate::api::metrics::{MetricRoute, MetricsRegistry};
+use crate::cluster::ClusterCoordinator;
 use crate::engine::Engine;
 use crate::error::EngineResult;
 
@@ -30,6 +32,17 @@ enum RouteId {
     ClusterSettings,
     ClusterState,
     ClusterStats,
+    ClusterTopology,
+    ClusterRebalance,
+    InternalPing,
+    InternalMetaIndex,
+    InternalShardDoc,
+    InternalShardBulk,
+    InternalShardSearch,
+    InternalShardCount,
+    InternalShardRefresh,
+    InternalShardForceMerge,
+    InternalShardExport,
     CatRoot,
     CatIndices,
     CatIndicesPattern,
@@ -116,6 +129,17 @@ impl RouteId {
             | RouteId::ClusterSettings
             | RouteId::ClusterState
             | RouteId::ClusterStats
+            | RouteId::ClusterTopology
+            | RouteId::ClusterRebalance
+            | RouteId::InternalPing
+            | RouteId::InternalMetaIndex
+            | RouteId::InternalShardDoc
+            | RouteId::InternalShardBulk
+            | RouteId::InternalShardSearch
+            | RouteId::InternalShardCount
+            | RouteId::InternalShardRefresh
+            | RouteId::InternalShardForceMerge
+            | RouteId::InternalShardExport
             | RouteId::CatRoot
             | RouteId::CatIndices
             | RouteId::CatIndicesPattern
@@ -132,6 +156,7 @@ impl RouteId {
 /// Pre-compiled radix-tree API router (zero-allocation path matching via `matchit`).
 pub struct ApiRouter {
     engine: Arc<Engine>,
+    cluster: Option<Arc<ClusterCoordinator>>,
     routes: RadixRouter<RouteId>,
     auth: AuthConfig,
     metrics: MetricsRegistry,
@@ -139,10 +164,18 @@ pub struct ApiRouter {
 
 impl ApiRouter {
     pub fn new(engine: Arc<Engine>) -> Arc<Self> {
-        Self::with_auth(engine, AuthConfig::default())
+        Self::with_auth_and_cluster(engine, AuthConfig::default(), None)
     }
 
     pub fn with_auth(engine: Arc<Engine>, auth: AuthConfig) -> Arc<Self> {
+        Self::with_auth_and_cluster(engine, auth, None)
+    }
+
+    pub fn with_auth_and_cluster(
+        engine: Arc<Engine>,
+        auth: AuthConfig,
+        cluster: Option<Arc<ClusterCoordinator>>,
+    ) -> Arc<Self> {
         let mut r = RadixRouter::new();
         let entries: &[(&str, RouteId)] = &[
             ("/", RouteId::Root),
@@ -156,6 +189,20 @@ impl ApiRouter {
             ("/_cluster/state", RouteId::ClusterState),
             ("/_cluster/state/*rest", RouteId::ClusterState),
             ("/_cluster/stats", RouteId::ClusterStats),
+            ("/_cluster/topology", RouteId::ClusterTopology),
+            ("/_cluster/rebalance", RouteId::ClusterRebalance),
+            ("/_internal/ping", RouteId::InternalPing),
+            ("/_internal/meta/index/:index", RouteId::InternalMetaIndex),
+            ("/_internal/shard/:index/:shard/_doc/:id", RouteId::InternalShardDoc),
+            ("/_internal/shard/:index/:shard/_bulk", RouteId::InternalShardBulk),
+            ("/_internal/shard/:index/:shard/_search", RouteId::InternalShardSearch),
+            ("/_internal/shard/:index/:shard/_count", RouteId::InternalShardCount),
+            ("/_internal/shard/:index/:shard/_refresh", RouteId::InternalShardRefresh),
+            (
+                "/_internal/shard/:index/:shard/_forcemerge",
+                RouteId::InternalShardForceMerge,
+            ),
+            ("/_internal/shard/:index/:shard/_export", RouteId::InternalShardExport),
             ("/_cat", RouteId::CatRoot),
             ("/_cat/indices", RouteId::CatIndices),
             ("/_cat/indices/:index", RouteId::CatIndicesPattern),
@@ -211,6 +258,7 @@ impl ApiRouter {
 
         Arc::new(Self {
             engine,
+            cluster,
             routes: r,
             auth,
             metrics: MetricsRegistry::new(),
@@ -219,6 +267,10 @@ impl ApiRouter {
 
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
+    }
+
+    pub fn cluster(&self) -> Option<&Arc<ClusterCoordinator>> {
+        self.cluster.as_ref()
     }
 
     pub fn auth(&self) -> &AuthConfig {
@@ -230,19 +282,49 @@ impl ApiRouter {
     }
 
     /// Returns `true` for routes that perform potentially blocking/CPU-heavy work (bulk ingest,
-    /// force merges, commits, reindex, delete-by-query, multi-search) and should run off the
-    /// `monoio` I/O reactor.
+    /// force merges, commits, reindex, delete-by-query, multi-search, or inter-pod cluster RPCs)
+    /// and should run off the `monoio` I/O reactor.
     #[inline]
-    pub fn should_offload(&self, target: &str) -> bool {
-        let raw_path = match memchr::memchr(b'?', target.as_bytes()) {
-            Some(pos) => &target[..pos],
-            None => target,
+    pub fn should_offload(&self, method: &Method, target: &str) -> bool {
+        let (raw_path, query) = match memchr::memchr(b'?', target.as_bytes()) {
+            Some(pos) => (&target[..pos], Some(&target[pos + 1..])),
+            None => (target, None),
         };
         let path = if raw_path.len() > 1 && raw_path.ends_with('/') {
             &raw_path[..raw_path.len() - 1]
         } else {
             raw_path
         };
+        if let Some(ref cluster) = self.cluster {
+            // Pure local fast paths run inline on `monoio` with zero BlockingPool bounce:
+            // - Internal ping, metrics, root
+            // - Pure local shard RPCs (`/_internal/shard/.../_search`, `_count`, `_doc`)
+            // - Local `GET /:index/_doc/:id` hits (0 network hops!)
+            if let Ok(m) = self.routes.at(path) {
+                match *m.value {
+                    RouteId::Root
+                    | RouteId::Metrics
+                    | RouteId::InternalPing
+                    | RouteId::InternalShardSearch
+                    | RouteId::InternalShardCount
+                    | RouteId::InternalShardDoc => return false,
+                    RouteId::IndexDocById if *method == Method::GET || *method == Method::HEAD => {
+                        let idx = m.params.get("index").unwrap_or_default();
+                        let id = m.params.get("id").unwrap_or_default();
+                        let routing = query.and_then(|q| {
+                            q.split('&')
+                                .find_map(|kv| kv.strip_prefix("routing="))
+                                .map(percent_decode)
+                        });
+                        if cluster.is_doc_local(idx, id, routing.as_deref()) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return true;
+        }
         match self.routes.at(path) {
             Ok(m) => matches!(
                 *m.value,
@@ -317,23 +399,35 @@ impl ApiRouter {
 
         let pretty = !query.is_some_and(|q| q.split('&').any(|kv| kv == "pretty=false"));
 
-        let is_metrics_path = path == "/_metrics" || path == "/metrics";
-        if self.auth.is_enabled()
-            && !self
-                .auth
-                .authorize(headers.authorization, headers.x_api_key, is_metrics_path)
-        {
-            let resp = ApiResponse::unauthorized(pretty);
-            self.metrics.record(
-                if is_metrics_path {
-                    MetricRoute::Metrics
-                } else {
-                    MetricRoute::Other
-                },
-                resp.status,
-                start.elapsed(),
-            );
-            return resp;
+        let is_internal_path = path.starts_with("/_internal/");
+        if is_internal_path {
+            if let Some(ref c) = self.cluster {
+                if !c.verify_cluster_secret(headers.x_cluster_secret) {
+                    let resp = ApiResponse::unauthorized(pretty);
+                    self.metrics
+                        .record(MetricRoute::Cluster, resp.status, start.elapsed());
+                    return resp;
+                }
+            }
+        } else {
+            let is_metrics_path = path == "/_metrics" || path == "/metrics";
+            if self.auth.is_enabled()
+                && !self
+                    .auth
+                    .authorize(headers.authorization, headers.x_api_key, is_metrics_path)
+            {
+                let resp = ApiResponse::unauthorized(pretty);
+                self.metrics.record(
+                    if is_metrics_path {
+                        MetricRoute::Metrics
+                    } else {
+                        MetricRoute::Other
+                    },
+                    resp.status,
+                    start.elapsed(),
+                );
+                return resp;
+            }
         }
 
         let matched = match self.routes.at(path) {
@@ -363,6 +457,7 @@ impl ApiRouter {
 
         let req = ApiRequest {
             engine: &self.engine,
+            cluster: self.cluster.as_deref(),
             method: method.clone(),
             path,
             query,
@@ -384,6 +479,29 @@ impl ApiRouter {
             (RouteId::ClusterSettings, "PUT") => kibana::put_cluster_settings(&req),
             (RouteId::ClusterState, "GET") => kibana::cluster_state(&req),
             (RouteId::ClusterStats, "GET") => kibana::cluster_stats(&req),
+            (RouteId::ClusterTopology, "GET") => cluster_api::cluster_topology(&req),
+            (RouteId::ClusterRebalance, "POST") => cluster_api::cluster_rebalance(&req),
+            (RouteId::InternalPing, "GET") => cluster_api::internal_ping(&req),
+            (RouteId::InternalMetaIndex, "PUT") => cluster_api::internal_put_index_meta(&req),
+            (RouteId::InternalShardDoc, "PUT" | "POST") => {
+                cluster_api::internal_shard_upsert_doc(&req)
+            }
+            (RouteId::InternalShardDoc, "DELETE") => cluster_api::internal_shard_delete_doc(&req),
+            (RouteId::InternalShardDoc, "GET") => cluster_api::internal_shard_get_doc(&req),
+            (RouteId::InternalShardBulk, "POST") => cluster_api::internal_shard_bulk(&req),
+            (RouteId::InternalShardSearch, "POST" | "GET") => {
+                cluster_api::internal_shard_search(&req)
+            }
+            (RouteId::InternalShardCount, "POST" | "GET") => {
+                cluster_api::internal_shard_count(&req)
+            }
+            (RouteId::InternalShardRefresh, "POST" | "GET") => {
+                cluster_api::internal_shard_refresh(&req)
+            }
+            (RouteId::InternalShardForceMerge, "POST") => {
+                cluster_api::internal_shard_forcemerge(&req)
+            }
+            (RouteId::InternalShardExport, "GET") => cluster_api::internal_shard_export(&req),
             (RouteId::CatRoot, "HEAD" | "GET") => Ok(ApiResponse::empty(StatusCode::OK)),
             (RouteId::CatIndices | RouteId::CatIndicesPattern, "GET") => kibana::cat_indices(&req),
             (RouteId::CatTemplates | RouteId::CatTemplatesName, "GET") => {

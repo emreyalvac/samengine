@@ -1228,7 +1228,7 @@ fn test_auth_api_key_and_basic_and_metrics_public() {
         &[],
         RequestHeaders {
             authorization: Some("ApiKey wrong-key"),
-            x_api_key: None,
+            ..RequestHeaders::default()
         },
     );
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
@@ -1237,15 +1237,15 @@ fn test_auth_api_key_and_basic_and_metrics_public() {
     for hdrs in [
         RequestHeaders {
             authorization: Some("ApiKey key-alpha"),
-            x_api_key: None,
+            ..RequestHeaders::default()
         },
         RequestHeaders {
             authorization: Some("Bearer key-beta"),
-            x_api_key: None,
+            ..RequestHeaders::default()
         },
         RequestHeaders {
-            authorization: None,
             x_api_key: Some("key-alpha"),
+            ..RequestHeaders::default()
         },
     ] {
         let ok = app.dispatch_with_headers(Method::GET, "/", &[], hdrs);
@@ -1276,7 +1276,7 @@ fn test_auth_api_key_and_basic_and_metrics_public() {
         &[],
         RequestHeaders {
             authorization: Some(&basic_hdr),
-            x_api_key: None,
+            ..RequestHeaders::default()
         },
     );
     assert_eq!(ok.status, StatusCode::OK);
@@ -3025,4 +3025,358 @@ fn test_regression_second_pass_audit_fixes() {
     assert_eq!(us["hits"]["hits"][0]["_source"]["pub"], "v3");
     assert!(us["hits"]["hits"][0]["_source"].get("secret").is_none());
     assert!(us["hits"]["hits"][0]["_source"].get("extra").is_none());
+}
+
+#[test]
+fn test_cluster_two_pods_sharding_durability_and_rebalance() {
+    use std::net::{SocketAddr, TcpListener};
+    use std::time::Duration;
+    use sam_engine::api::auth::AuthConfig;
+    use sam_engine::api::server::run_multicore_server;
+    use sam_engine::cluster::topology::{ClusterConfig, DurabilityLevel};
+    use sam_engine::cluster::transport::PeerTransport;
+    use sam_engine::cluster::ClusterCoordinator;
+
+    fn pick_free_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    fn spawn_pod(
+        node_id: &str,
+        port: u16,
+        peers: Vec<String>,
+        default_durability: DurabilityLevel,
+    ) -> Arc<ClusterCoordinator> {
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let engine = Engine::new_in_memory(EngineConfig {
+            node_name: node_id.to_string(),
+            auto_refresh_interval: None,
+            writer_memory_bytes: 15_000_000,
+            ..EngineConfig::default()
+        });
+        let mut cfg = ClusterConfig::new(node_id, addr.to_string(), peers);
+        cfg.default_durability = default_durability;
+        cfg.heartbeat_interval = Duration::from_millis(80);
+        cfg.peer_timeout = Duration::from_millis(1500);
+        cfg.rebalance_delay = Duration::from_millis(120);
+        cfg.async_repl_flush_interval = Duration::from_millis(5);
+        cfg.rebalance_chunk_delay = Duration::from_millis(0);
+
+        let coord = ClusterCoordinator::start(Arc::clone(&engine), cfg);
+        let router = ApiRouter::with_auth_and_cluster(
+            engine,
+            AuthConfig::default(),
+            Some(Arc::clone(&coord)),
+        );
+        std::thread::spawn(move || {
+            let _ = run_multicore_server(addr, router, 2);
+        });
+        coord
+    }
+
+    let p1 = pick_free_port();
+    let p2 = pick_free_port();
+    let addr1 = format!("127.0.0.1:{p1}");
+    let addr2 = format!("127.0.0.1:{p2}");
+
+    let c1 = spawn_pod("pod-1", p1, vec![addr2.clone()], DurabilityLevel::All);
+    let c2 = spawn_pod("pod-2", p2, vec![addr1.clone()], DurabilityLevel::All);
+    let client = PeerTransport::new(None);
+
+    // Wait until both pods discover each other via heartbeat
+    let mut ready = false;
+    for _ in 0..60 {
+        if let (Ok(r1), Ok(r2)) = (
+            client.get(&addr1, "/_cluster/health?pretty=false"),
+            client.get(&addr2, "/_cluster/health?pretty=false"),
+        ) {
+            let v1: Value = serde_json::from_slice(&r1.body).unwrap_or_default();
+            let v2: Value = serde_json::from_slice(&r2.body).unwrap_or_default();
+            if v1["number_of_nodes"] == 2 && v2["number_of_nodes"] == 2 {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "2-pod cluster failed to discover peers");
+
+    // 1. Create a 2-shard, 1-replica index with dense_vector on Pod 1
+    let create_body = serde_json::to_vec(&json!({
+        "settings": {
+            "number_of_shards": 2,
+            "number_of_replicas": 1,
+            "replication_mode": "all"
+        },
+        "mappings": {
+            "properties": {
+                "title": { "type": "text" },
+                "category": { "type": "keyword" },
+                "price": { "type": "double" },
+                "vec": { "type": "dense_vector", "dims": 3, "similarity": "cosine" }
+            }
+        }
+    }))
+    .unwrap();
+    let r = client
+        .send(&addr1, "PUT", "/dist_items?pretty=false", "application/json", &create_body)
+        .unwrap();
+    assert_eq!(r.status, 200);
+
+    // Verify cluster health shows 2 primary shards + 2 replica shards = 4 active shards, green
+    let h = client.get(&addr2, "/_cluster/health/dist_items?pretty=false").unwrap();
+    let hv: Value = serde_json::from_slice(&h.body).unwrap();
+    assert_eq!(hv["status"], "green");
+    assert_eq!(hv["active_primary_shards"], 2);
+    assert_eq!(hv["active_shards"], 4);
+
+    // 2. Sync durability (`?durability=all`): write via Pod 1 -> immediately visible on BOTH pods!
+    let d1 = serde_json::to_vec(&json!({
+        "title": "Sync Rust Item",
+        "category": "books",
+        "price": 100.0,
+        "vec": [1.0, 0.0, 0.0]
+    }))
+    .unwrap();
+    let w1 = client
+        .send(
+            &addr1,
+            "PUT",
+            "/dist_items/_doc/sync1?durability=all&pretty=false",
+            "application/json",
+            &d1,
+        )
+        .unwrap();
+    assert_eq!(w1.status, 201);
+    let w1v: Value = serde_json::from_slice(&w1.body).unwrap();
+    assert_eq!(w1v["_shards"]["total"], 2);
+    assert_eq!(w1v["_shards"]["successful"], 2);
+
+    // Point lookup on Pod 2 sees it immediately
+    let g2 = client
+        .get(&addr2, "/dist_items/_doc/sync1?pretty=false")
+        .unwrap();
+    assert_eq!(g2.status, 200);
+    let g2v: Value = serde_json::from_slice(&g2.body).unwrap();
+    assert_eq!(g2v["found"], true);
+    assert_eq!(g2v["_source"]["price"], 100.0);
+
+    // 3. Couchbase-style async durability (`?durability=none`): write 20 docs via Pod 1
+    for i in 0..20 {
+        let doc = serde_json::to_vec(&json!({
+            "title": format!("Async Rust Book {i}"),
+            "category": if i % 2 == 0 { "books" } else { "hardware" },
+            "price": 50.0 + (i as f64) * 10.0,
+            "vec": [0.9, 0.1 * ((i % 5) as f64), 0.0]
+        }))
+        .unwrap();
+        let wr = client
+            .send(
+                &addr1,
+                "PUT",
+                &format!("/dist_items/_doc/async_{i}?durability=none&pretty=false"),
+                "application/json",
+                &doc,
+            )
+            .unwrap();
+        assert_eq!(wr.status, 201);
+    }
+
+    // 4. Quorum durability (`?durability=majority`)
+    let dm = serde_json::to_vec(&json!({
+        "title": "Majority Quorum Doc",
+        "category": "books",
+        "price": 500.0,
+        "vec": [0.0, 1.0, 0.0]
+    }))
+    .unwrap();
+    let wm = client
+        .send(
+            &addr2,
+            "PUT",
+            "/dist_items/_doc/maj1?durability=majority&pretty=false",
+            "application/json",
+            &dm,
+        )
+        .unwrap();
+    assert_eq!(wm.status, 201);
+
+    // Wait briefly for background async mini-batch replicator to flush all 20 ops
+    std::thread::sleep(Duration::from_millis(80));
+    let topo = client.get(&addr1, "/_cluster/topology?pretty=false").unwrap();
+    let topov: Value = serde_json::from_slice(&topo.body).unwrap();
+    assert!(
+        topov["stats"]["replication"]["async_flushed_ops"]
+            .as_u64()
+            .unwrap_or(0)
+            + {
+                let topo2 = client.get(&addr2, "/_cluster/topology?pretty=false").unwrap();
+                let t2v: Value = serde_json::from_slice(&topo2.body).unwrap();
+                t2v["stats"]["replication"]["async_flushed_ops"]
+                    .as_u64()
+                    .unwrap_or(0)
+            }
+            >= 20,
+        "expected async mini-batch replicator to flush all 20 ops"
+    );
+
+    // 5. Distributed _bulk (40 docs split across both shards) via Pod 2
+    let mut nd = String::new();
+    for i in 0..40 {
+        nd.push_str(&format!("{{\"index\":{{\"_id\":\"bulk_{i}\"}}}}\n"));
+        let cat = if i % 2 == 0 { "books" } else { "hardware" };
+        let price = 10.0 + (i as f64) * 5.0;
+        nd.push_str(&format!(
+            "{{\"title\":\"Bulk Distributed Rust {i}\",\"category\":\"{cat}\",\"price\":{price},\"vec\":[0.8,0.2,0.0]}}\n"
+        ));
+    }
+    let br = client
+        .send(
+            &addr2,
+            "POST",
+            "/dist_items/_bulk?durability=all&refresh=true&pretty=false",
+            "application/x-ndjson",
+            nd.as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(br.status, 200);
+    let brv: Value = serde_json::from_slice(&br.body).unwrap();
+    assert_eq!(brv["errors"], false);
+    assert_eq!(brv["items"].as_array().unwrap().len(), 40);
+
+    // Refresh both pods
+    let _ = client.send(&addr1, "POST", "/dist_items/_refresh?pretty=false", "application/json", &[]);
+
+    // 6. Verify exact distributed _count (1 + 20 + 1 + 40 = 62) from BOTH pods
+    let cnt1: Value = serde_json::from_slice(
+        &client
+            .send(&addr1, "POST", "/dist_items/_count?pretty=false", "application/json", b"{}")
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    let cnt2: Value = serde_json::from_slice(
+        &client
+            .send(&addr2, "POST", "/dist_items/_count?pretty=false", "application/json", b"{}")
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(cnt1["count"], 62);
+    assert_eq!(cnt2["count"], 62);
+
+    // 7. Distributed scatter-gather _search with sort + pagination + aggs returns identical results on Pod 1 & Pod 2
+    let search_q = serde_json::to_vec(&json!({
+        "from": 0,
+        "size": 5,
+        "query": { "term": { "category": "books" } },
+        "sort": [{ "price": "desc" }],
+        "aggs": {
+            "max_price": { "max": { "field": "price" } },
+            "by_cat": {
+                "terms": { "field": "category" },
+                "aggs": { "avg_p": { "avg": { "field": "price" } } }
+            }
+        }
+    }))
+    .unwrap();
+    let sr1: Value = serde_json::from_slice(
+        &client
+            .send(&addr1, "POST", "/dist_items/_search?pretty=false", "application/json", &search_q)
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    let sr2: Value = serde_json::from_slice(
+        &client
+            .send(&addr2, "POST", "/dist_items/_search?pretty=false", "application/json", &search_q)
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    // Books count: sync1 (1) + 10 async books + maj1 (1) + 20 bulk books = 32
+    assert_eq!(sr1["hits"]["total"]["value"], 32);
+    assert_eq!(sr2["hits"]["total"]["value"], 32);
+    assert_eq!(sr1["hits"]["hits"][0]["_id"], "maj1");
+    assert_eq!(sr2["hits"]["hits"][0]["_id"], "maj1");
+    assert_eq!(sr1["aggregations"]["max_price"]["value"], 500.0);
+    assert_eq!(sr2["aggregations"]["max_price"]["value"], 500.0);
+    let avg1 = sr1["aggregations"]["by_cat"]["buckets"][0]["avg_p"]["value"]
+        .as_f64()
+        .unwrap();
+    let avg2 = sr2["aggregations"]["by_cat"]["buckets"][0]["avg_p"]["value"]
+        .as_f64()
+        .unwrap();
+    assert!((avg1 - avg2).abs() < 1e-6);
+
+    // 8. Distributed kNN vector search across both shards finds exact nearest neighbor
+    let knn_q = serde_json::to_vec(&json!({
+        "size": 3,
+        "knn": {
+            "field": "vec",
+            "query_vector": [0.0, 1.0, 0.0],
+            "k": 3,
+            "num_candidates": 20
+        }
+    }))
+    .unwrap();
+    let kr: Value = serde_json::from_slice(
+        &client
+            .send(&addr1, "POST", "/dist_items/_search?pretty=false", "application/json", &knn_q)
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(kr["hits"]["hits"][0]["_id"], "maj1");
+
+    // 9. Dynamic pod join + shard rebalance: spin up Pod 3 joining existing cluster
+    let p3 = pick_free_port();
+    let addr3 = format!("127.0.0.1:{p3}");
+    let c3 = spawn_pod(
+        "pod-3",
+        p3,
+        vec![addr1.clone(), addr2.clone()],
+        DurabilityLevel::All,
+    );
+
+    let mut pod3_ready = false;
+    for _ in 0..60 {
+        if let Ok(r3) = client.get(&addr3, "/_cluster/health?pretty=false") {
+            let v3: Value = serde_json::from_slice(&r3.body).unwrap_or_default();
+            if v3["number_of_nodes"].as_u64().unwrap_or(0) >= 3 {
+                pod3_ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(pod3_ready, "pod-3 failed to join cluster");
+
+    // Trigger immediate rebalance across all 3 pods and verify Pod 3 serves all 62 docs cleanly
+    for a in [&addr3, &addr1, &addr2] {
+        let _ = client.send(a, "POST", "/_cluster/rebalance?pretty=false", "application/json", &[]);
+    }
+    let cnt3: Value = serde_json::from_slice(
+        &client
+            .send(&addr3, "POST", "/dist_items/_count?pretty=false", "application/json", b"{}")
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(cnt3["count"], 62);
+
+    // 10. DELETE index propagates across cluster
+    let del = client
+        .send(&addr3, "DELETE", "/dist_items?pretty=false", "application/json", &[])
+        .unwrap();
+    assert_eq!(del.status, 200);
+    let after = client
+        .send(&addr1, "POST", "/dist_items/_count?pretty=false", "application/json", b"{}")
+        .unwrap();
+    assert_eq!(after.status, 404);
+
+    c1.shutdown();
+    c2.shutdown();
+    c3.shutdown();
 }

@@ -1,4 +1,5 @@
 pub mod api;
+pub mod cluster;
 pub mod dsl;
 pub mod engine;
 pub mod error;

@@ -44,9 +44,9 @@ impl BlockingPool {
         static POOL: OnceLock<BlockingPool> = OnceLock::new();
         POOL.get_or_init(|| {
             let num_threads = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 8))
-                .unwrap_or(4);
-            let (tx, rx) = flume::bounded::<BlockingJob>(512);
+                .map(|n| n.get().clamp(4, 32))
+                .unwrap_or(8);
+            let (tx, rx) = flume::bounded::<BlockingJob>(1024);
             for idx in 0..num_threads {
                 let rx_c = rx.clone();
                 let _ = std::thread::Builder::new()
@@ -316,6 +316,7 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
             resp_encoding,
             authorization,
             x_api_key,
+            x_cluster_secret,
         ) = loop {
             if !buf.is_empty() {
                 let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
@@ -343,8 +344,10 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
                         let mut accept_encoding_raw: Option<String> = None;
                         let mut authorization: Option<String> = None;
                         let mut x_api_key: Option<String> = None;
+                        let mut x_cluster_secret: Option<String> = None;
 
                         let auth_enabled = router.auth().is_enabled();
+                        let cluster_enabled = router.cluster().is_some();
                         for h in req.headers.iter() {
                             match h.name.len() {
                                 6 if h.name.eq_ignore_ascii_case("expect") => {
@@ -357,6 +360,13 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
                                 9 if auth_enabled && h.name.eq_ignore_ascii_case("x-api-key") => {
                                     if let Ok(s) = std::str::from_utf8(h.value) {
                                         x_api_key = Some(s.to_string());
+                                    }
+                                }
+                                20 if cluster_enabled
+                                    && h.name.eq_ignore_ascii_case("x-sam-cluster-secret") =>
+                                {
+                                    if let Ok(s) = std::str::from_utf8(h.value) {
+                                        x_cluster_secret = Some(s.to_string());
                                     }
                                 }
                                 10 if h.name.eq_ignore_ascii_case("connection") => {
@@ -485,6 +495,7 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
                             resp_encoding,
                             authorization,
                             x_api_key,
+                            x_cluster_secret,
                         );
                     }
                     Ok(httparse::Status::Partial) => {
@@ -650,7 +661,8 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
             continue;
         }
 
-        let offload = router.should_offload(&target) || raw_body_len >= OFFLOAD_BODY_THRESHOLD;
+        let offload =
+            router.should_offload(&method, &target) || raw_body_len >= OFFLOAD_BODY_THRESHOLD;
 
         let response: ApiResponse = if offload {
             let raw_body_vec: Vec<u8> = match body_owned {
@@ -662,6 +674,7 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
             let target_c = target.clone();
             let auth_c = authorization.clone();
             let key_c = x_api_key.clone();
+            let secret_c = x_cluster_secret.clone();
             BlockingPool::global()
                 .spawn(move || {
                     let body_res: Result<Vec<u8>, StatusCode> =
@@ -675,6 +688,7 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
                             let req_headers = RequestHeaders {
                                 authorization: auth_c.as_deref(),
                                 x_api_key: key_c.as_deref(),
+                                x_cluster_secret: secret_c.as_deref(),
                             };
                             let mut resp = router_c.dispatch_with_headers(
                                 method_c,
@@ -744,6 +758,7 @@ pub async fn handle_connection(mut stream: TcpStream, router: Arc<ApiRouter>) {
             let req_headers = RequestHeaders {
                 authorization: authorization.as_deref(),
                 x_api_key: x_api_key.as_deref(),
+                x_cluster_secret: x_cluster_secret.as_deref(),
             };
             let mut resp =
                 router.dispatch_with_headers(method, &target, body_slice, req_headers);
