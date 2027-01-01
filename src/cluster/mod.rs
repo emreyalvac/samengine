@@ -66,8 +66,10 @@ impl ScatterPool {
 }
 
 use chrono::Utc;
+use fxhash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use simd_json::prelude::*;
 use tracing::{debug, info, warn};
 
 use crate::api::bulk::execute_bulk_on_managed_shard;
@@ -115,6 +117,22 @@ pub struct ClusterStatsView {
     pub replication: ReplicationStatsSnapshot,
 }
 
+/// Pre-computed immutable routing entry for a single active logical index.
+/// Avoids cloning `ClusterIndexMeta` / `CreateIndexRequest` or re-sorting peer lists on hot paths.
+#[derive(Debug, Clone)]
+pub struct CachedIndexRoute {
+    pub meta: Arc<ClusterIndexMeta>,
+    pub assignments: Vec<ShardAssignment>,
+    pub is_local_owner: Vec<bool>,
+    pub is_local_primary: Vec<bool>,
+}
+
+/// Snapshot of pre-computed shard routes across all active indices.
+#[derive(Debug, Default)]
+pub struct RoutingTable {
+    pub by_name: FxHashMap<String, Arc<CachedIndexRoute>>,
+}
+
 /// Coordinates multi-pod membership, shard routing, durability replication, scatter-gather search,
 /// and throttled rebalancing across peer nodes.
 pub struct ClusterCoordinator {
@@ -127,6 +145,8 @@ pub struct ClusterCoordinator {
     peer_shards: RwLock<HashMap<String, HashSet<(String, u32)>>>,
     /// Cluster-wide logical index definitions (including tombstones for deletes).
     indices: RwLock<BTreeMap<String, ClusterIndexMeta>>,
+    /// Pre-computed immutable routing snapshot refreshed only when membership or index metadata changes.
+    routing_table: RwLock<Arc<RoutingTable>>,
     /// Local `(index, shard_id)` pairs that are populated/synced and safe to serve & export.
     synced_shards: RwLock<HashSet<(String, u32)>>,
     epoch_counter: AtomicU64,
@@ -178,6 +198,7 @@ impl ClusterCoordinator {
             peers: RwLock::new(initial_peers),
             peer_shards: RwLock::new(HashMap::new()),
             indices: RwLock::new(BTreeMap::new()),
+            routing_table: RwLock::new(Arc::new(RoutingTable::default())),
             synced_shards: RwLock::new(HashSet::new()),
             epoch_counter: AtomicU64::new(1),
             read_rr: AtomicU64::new(0),
@@ -282,21 +303,116 @@ impl ClusterCoordinator {
             .unwrap_or(false)
     }
 
-    /// Fast non-blocking check indicating whether a `GET /{index}/_doc/{id}` can be served
+    #[inline]
+    pub fn routing_snapshot(&self) -> Arc<RoutingTable> {
+        self.routing_table
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(RoutingTable::default()))
+    }
+
+    #[inline]
+    pub fn get_route(&self, index: &str) -> EngineResult<Arc<CachedIndexRoute>> {
+        let table = self.routing_snapshot();
+        table
+            .by_name
+            .get(index)
+            .cloned()
+            .ok_or_else(|| EngineError::IndexNotFound(index.to_string()))
+    }
+
+    fn rebuild_routing_table(&self) {
+        let alive = self.alive_node_addrs();
+        let active = self.active_indices();
+        let mut by_name = FxHashMap::with_capacity_and_hasher(active.len(), Default::default());
+        for meta in active {
+            let assignments = compute_shard_assignments(
+                &meta.name,
+                meta.number_of_shards,
+                meta.number_of_replicas,
+                &alive,
+            );
+            let mut is_local_owner = vec![false; assignments.len()];
+            let mut is_local_primary = vec![false; assignments.len()];
+            for a in &assignments {
+                let sid = a.shard_id as usize;
+                if sid < assignments.len() {
+                    let pri = a.primary == self.self_addr();
+                    is_local_primary[sid] = pri;
+                    is_local_owner[sid] = pri || a.replicas.iter().any(|r| r == self.self_addr());
+                }
+            }
+            let name = meta.name.clone();
+            by_name.insert(
+                name,
+                Arc::new(CachedIndexRoute {
+                    meta: Arc::new(meta),
+                    assignments,
+                    is_local_owner,
+                    is_local_primary,
+                }),
+            );
+        }
+        if let Ok(mut g) = self.routing_table.write() {
+            *g = Arc::new(RoutingTable { by_name });
+        }
+    }
+
+    /// Fast zero-allocation check indicating whether a `GET /{index}/_doc/{id}` can be served
     /// directly from a local primary or replica shard with zero network hops.
     #[inline]
     pub fn is_doc_local(&self, index: &str, id: &str, routing: Option<&str>) -> bool {
-        let Ok(meta) = self.get_index_meta(index) else {
+        let Ok(route) = self.get_route(index) else {
             return false;
         };
-        let shard_id = route_shard(routing.unwrap_or(id), meta.number_of_shards);
-        let assignments = self.shard_assignments(&meta);
-        let Some(a) = assignments.into_iter().find(|x| x.shard_id == shard_id) else {
+        let shard_id = route_shard(routing.unwrap_or(id), route.meta.number_of_shards);
+        let owns = route
+            .is_local_owner
+            .get(shard_id as usize)
+            .copied()
+            .unwrap_or(false);
+        owns && self.engine.get_shard(&route.meta.name, shard_id).is_some()
+    }
+
+    /// Fast zero-allocation check indicating whether a `PUT/POST /{index}/_doc/{id}` executes
+    /// purely locally without waiting on any network RTT (local primary + either 0 replicas or
+    /// async `DurabilityLevel::None`).
+    #[inline]
+    pub fn is_doc_local_nonblocking_write(
+        &self,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+        durability_param: Option<&str>,
+        refresh_param: Option<&str>,
+    ) -> bool {
+        if matches!(refresh_param, Some("true") | Some("wait_for") | Some("")) {
+            return false;
+        }
+        let Ok(route) = self.get_route(index) else {
             return false;
         };
-        let owns = a.primary == self.self_addr()
-            || a.replicas.iter().any(|r| r == self.self_addr());
-        owns && self.engine.get_shard(&meta.name, shard_id).is_some()
+        let shard_id = route_shard(routing.unwrap_or(id), route.meta.number_of_shards);
+        let is_pri = route
+            .is_local_primary
+            .get(shard_id as usize)
+            .copied()
+            .unwrap_or(false);
+        if !is_pri {
+            return false;
+        }
+        let dur = match durability_param {
+            Some(raw) => match DurabilityLevel::parse_str(raw) {
+                Ok(d) => d,
+                Err(_) => return false,
+            },
+            None => route.meta.default_durability,
+        };
+        let no_replicas = route
+            .assignments
+            .get(shard_id as usize)
+            .is_some_and(|a| a.replicas.is_empty());
+        no_replicas || dur == DurabilityLevel::None
     }
 
     pub fn resolve_active_indices(&self, pattern: &str) -> EngineResult<Vec<ClusterIndexMeta>> {
@@ -401,7 +517,12 @@ impl ClusterCoordinator {
         if addr.is_empty() || addr == self.self_addr() {
             return;
         }
+        let mut changed = false;
         if let Ok(mut g) = self.peers.write() {
+            let was_alive = g.get(&addr).is_some_and(|n| n.alive);
+            if !was_alive {
+                changed = true;
+            }
             g.insert(
                 addr.clone(),
                 NodeInfo {
@@ -411,6 +532,9 @@ impl ClusterCoordinator {
                     last_seen_ms: Utc::now().timestamp_millis(),
                 },
             );
+        }
+        if changed {
+            self.rebuild_routing_table();
         }
     }
 
@@ -523,6 +647,7 @@ impl ClusterCoordinator {
             if let Ok(mut sg) = self.synced_shards.write() {
                 sg.retain(|(idx, _)| idx != &meta.name);
             }
+            self.rebuild_routing_table();
             return Ok(());
         }
 
@@ -543,10 +668,14 @@ impl ClusterCoordinator {
                 }
             }
         }
+        self.rebuild_routing_table();
         Ok(())
     }
 
     fn ensure_local_shard(&self, meta: &ClusterIndexMeta, shard_id: u32) -> EngineResult<()> {
+        if self.engine.get_shard(&meta.name, shard_id).is_some() {
+            return Ok(());
+        }
         self.engine
             .create_or_ensure_shard(&meta.name, shard_id, meta.create_request.clone())?;
         if let Ok(mut sg) = self.synced_shards.write() {
@@ -558,6 +687,260 @@ impl ClusterCoordinator {
     // -------------------------------------------------------------------------
     // Document CRUD with shard routing + durability replication
     // -------------------------------------------------------------------------
+
+    /// Zero-copy fast path for `PUT/POST /{index}/_doc/{id}` and `_create/{id}`:
+    /// - Uses cached `RoutingTable` (zero metadata clones, zero sorts).
+    /// - If this node is NOT the primary, forwards raw `raw_body` bytes directly without JSON
+    ///   parsing/re-serialization and returns compact response bytes verbatim when `!pretty`.
+    /// - If this node IS the primary, skips `synced_shards.write()` lock on existing shards and
+    ///   formats compact JSON directly via `itoa`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_or_create_doc_bytes(
+        &self,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+        raw_body: &[u8],
+        force_create: bool,
+        refresh: bool,
+        check: ConcurrencyCheck,
+        durability_override: Option<DurabilityLevel>,
+        pretty: bool,
+    ) -> EngineResult<(u16, Vec<u8>)> {
+        let route = self.get_route(index)?;
+        let durability = durability_override.unwrap_or(route.meta.default_durability);
+        let shard_id = route_shard(routing.unwrap_or(id), route.meta.number_of_shards);
+        let assignment = route
+            .assignments
+            .get(shard_id as usize)
+            .ok_or_else(|| EngineError::Internal(format!("no owner for shard {index}[{shard_id}]")))?;
+
+        if route.is_local_primary[shard_id as usize] {
+            if raw_body.is_empty() || crate::simd::is_all_ascii_whitespace(raw_body) {
+                return Err(EngineError::QueryParsing(
+                    "request body must contain a JSON object".to_string(),
+                ));
+            }
+            let source: Value = crate::simd::parse_json_value(raw_body)?;
+            self.ensure_local_shard(&route.meta, shard_id)?;
+            let runtime = self
+                .engine
+                .get_or_init_shard_runtime(&route.meta.name, shard_id, &source)?;
+
+            let (existed, doc_meta) = if force_create {
+                let m = runtime.create_doc(id, &source, refresh)?;
+                (false, m)
+            } else {
+                runtime.upsert_doc_checked(id, &source, refresh, check)?
+            };
+
+            let (ok_reps, fail_reps) = if assignment.replicas.is_empty() {
+                (0, 0)
+            } else {
+                let raw_str = std::str::from_utf8(raw_body)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| serde_json::to_string(&source).unwrap_or_default());
+                self.replicator.replicate_upsert(
+                    &assignment.replicas,
+                    &route.meta.name,
+                    shard_id,
+                    id,
+                    &raw_str,
+                    refresh,
+                    durability,
+                )?
+            };
+
+            let status = if existed { 200 } else { 201 };
+            let total_copies = (1 + assignment.replicas.len()) as u32;
+            let result_str = if existed { "updated" } else { "created" };
+
+            if !pretty {
+                let mut ib = itoa::Buffer::new();
+                let mut out = Vec::with_capacity(180 + route.meta.name.len() + id.len());
+                out.extend_from_slice(b"{\"_index\":");
+                crate::dsl::write_json_str(&mut out, &route.meta.name);
+                out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
+                crate::dsl::write_json_str(&mut out, id);
+                out.extend_from_slice(b",\"_version\":");
+                out.extend_from_slice(ib.format(doc_meta.version).as_bytes());
+                out.extend_from_slice(b",\"result\":\"");
+                out.extend_from_slice(result_str.as_bytes());
+                out.extend_from_slice(b"\",\"_shards\":{\"total\":");
+                out.extend_from_slice(ib.format(total_copies).as_bytes());
+                out.extend_from_slice(b",\"successful\":");
+                out.extend_from_slice(ib.format(1 + ok_reps).as_bytes());
+                out.extend_from_slice(b",\"skipped\":0,\"failed\":");
+                out.extend_from_slice(ib.format(fail_reps).as_bytes());
+                out.extend_from_slice(b"},\"_seq_no\":");
+                out.extend_from_slice(ib.format(doc_meta.seq_no).as_bytes());
+                out.extend_from_slice(b",\"_primary_term\":");
+                out.extend_from_slice(ib.format(doc_meta.primary_term).as_bytes());
+                out.push(b'}');
+                return Ok((status, out));
+            }
+
+            let resp = IndexDocResponse {
+                _index: route.meta.name.clone(),
+                _type: "_doc".to_string(),
+                _id: id.to_string(),
+                _version: doc_meta.version,
+                result: result_str.to_string(),
+                _shards: ShardsInfo {
+                    total: total_copies,
+                    successful: 1 + ok_reps,
+                    skipped: 0,
+                    failed: fail_reps,
+                },
+                _seq_no: doc_meta.seq_no,
+                _primary_term: doc_meta.primary_term,
+            };
+            let mut bytes =
+                serde_json::to_vec_pretty(&resp).map_err(|e| EngineError::Internal(e.to_string()))?;
+            bytes.push(b'\n');
+            return Ok((status, bytes));
+        }
+
+        // Non-primary: forward raw bytes directly to primary without parsing or re-serializing!
+        let mut path = if force_create {
+            format!(
+                "/{}/_create/{}?pretty=false&durability={}",
+                url_encode_segment(&route.meta.name),
+                url_encode_segment(id),
+                durability.as_str()
+            )
+        } else {
+            format!(
+                "/{}/_doc/{}?pretty=false&durability={}",
+                url_encode_segment(&route.meta.name),
+                url_encode_segment(id),
+                durability.as_str()
+            )
+        };
+        if refresh {
+            path.push_str("&refresh=true");
+        }
+        if let Some(rk) = routing {
+            path.push_str("&routing=");
+            path.push_str(&url_encode_segment(rk));
+        }
+        if let Some(sn) = check.if_seq_no {
+            path.push_str(&format!("&if_seq_no={sn}"));
+        }
+        if let Some(pt) = check.if_primary_term {
+            path.push_str(&format!("&if_primary_term={pt}"));
+        }
+
+        let peer_resp = self
+            .transport
+            .send(&assignment.primary, "PUT", &path, "application/json", raw_body)
+            .map_err(|e| {
+                EngineError::Internal(format!(
+                    "forward write to primary [{}] failed: {e}",
+                    assignment.primary
+                ))
+            })?;
+
+        if !(200..300).contains(&peer_resp.status) {
+            return Err(peer_error_from_response(peer_resp.status, &peer_resp.body));
+        }
+        if !pretty {
+            return Ok((peer_resp.status, peer_resp.body));
+        }
+        let parsed: Value = crate::simd::parse_json_value(&peer_resp.body)?;
+        let mut bytes =
+            serde_json::to_vec_pretty(&parsed).map_err(|e| EngineError::Internal(e.to_string()))?;
+        bytes.push(b'\n');
+        Ok((peer_resp.status, bytes))
+    }
+
+    /// Zero-copy compact `GET /{index}/_doc/{id}` fast path:
+    /// - Local primary/replica hit: splices raw `_source` bytes directly with `itoa`.
+    /// - Remote shard hit: returns the peer's compact JSON response bytes verbatim (0 JSON parse!).
+    pub fn get_doc_passthrough_compact(
+        &self,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+    ) -> EngineResult<(u16, Vec<u8>)> {
+        let route = self.get_route(index)?;
+        let shard_id = route_shard(routing.unwrap_or(id), route.meta.number_of_shards);
+        let assignment = route
+            .assignments
+            .get(shard_id as usize)
+            .ok_or_else(|| EngineError::Internal(format!("no owner for shard {index}[{shard_id}]")))?;
+
+        if route.is_local_owner[shard_id as usize] {
+            if let Some(managed) = self.engine.get_shard(&route.meta.name, shard_id) {
+                let hit = match managed.runtime_if_ready()? {
+                    Some(rt) => rt.get_doc_raw_with_meta(id)?,
+                    None => None,
+                };
+                let mut ibuf = itoa::Buffer::new();
+                return match hit {
+                    Some((raw_opt, meta)) => {
+                        let extra = raw_opt.as_ref().map_or(0, |s| s.len() + 12);
+                        let mut out =
+                            Vec::with_capacity(140 + route.meta.name.len() + id.len() + extra);
+                        out.extend_from_slice(b"{\"_index\":");
+                        crate::dsl::write_json_str(&mut out, &route.meta.name);
+                        out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
+                        crate::dsl::write_json_str(&mut out, id);
+                        out.extend_from_slice(b",\"_version\":");
+                        out.extend_from_slice(ibuf.format(meta.version).as_bytes());
+                        out.extend_from_slice(b",\"_seq_no\":");
+                        out.extend_from_slice(ibuf.format(meta.seq_no).as_bytes());
+                        out.extend_from_slice(b",\"_primary_term\":");
+                        out.extend_from_slice(ibuf.format(meta.primary_term).as_bytes());
+                        out.extend_from_slice(b",\"found\":true");
+                        if let Some(raw) = raw_opt {
+                            out.extend_from_slice(b",\"_source\":");
+                            out.extend_from_slice(raw.trim().as_bytes());
+                        }
+                        out.push(b'}');
+                        Ok((200, out))
+                    }
+                    None => {
+                        let mut out = Vec::with_capacity(96 + route.meta.name.len() + id.len());
+                        out.extend_from_slice(b"{\"_index\":");
+                        crate::dsl::write_json_str(&mut out, &route.meta.name);
+                        out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
+                        crate::dsl::write_json_str(&mut out, id);
+                        out.extend_from_slice(b",\"found\":false}");
+                        Ok((404, out))
+                    }
+                };
+            }
+        }
+
+        // Remote shard: forward and return verbatim JSON bytes without re-parsing!
+        let path = format!(
+            "/_internal/shard/{}/{}/_doc/{}?pretty=false",
+            url_encode_segment(&route.meta.name),
+            shard_id,
+            url_encode_segment(id)
+        );
+        let mut last_err = String::new();
+        for peer in std::iter::once(&assignment.primary).chain(assignment.replicas.iter()) {
+            if peer == self.self_addr() {
+                continue;
+            }
+            match self.transport.get(peer, &path) {
+                Ok(resp) if resp.status == 200 || resp.status == 404 => {
+                    return Ok((resp.status, resp.body));
+                }
+                Ok(resp) => {
+                    last_err = format!("peer {peer} returned HTTP {}", resp.status);
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        Err(EngineError::Internal(format!(
+            "failed to fetch doc [{index}/{id}] from shard {shard_id}: {last_err}"
+        )))
+    }
 
     pub fn upsert_or_create_doc(
         &self,
@@ -870,15 +1253,18 @@ impl ClusterCoordinator {
             ));
         }
 
-        // Split NDJSON into individual ops, routing each op to `(index, shard_id)`.
+        // Split NDJSON into individual ops using zero-copy `simd_json::BorrowedValue` and cached
+        // `RoutingTable` (avoids locking/cloning `ClusterIndexMeta` or re-serializing action lines).
+        let routing_table = self.routing_snapshot();
         let lines = crate::simd::split_ndjson_lines(raw_bytes);
         let mut cursor = 0usize;
         let mut op_count = 0usize;
         let mut has_errors = false;
 
         // `(index, shard_id) -> (vec of original op positions, raw NDJSON bytes for this shard)`
-        let mut buckets: HashMap<(String, u32), (Vec<usize>, Vec<u8>)> = HashMap::new();
+        let mut buckets: FxHashMap<(String, u32), (Vec<usize>, Vec<u8>)> = FxHashMap::default();
         let mut early_errors: Vec<(usize, Map<String, Value>)> = Vec::new();
+        let mut scratch = Vec::with_capacity(256);
 
         while cursor < lines.len() {
             let action_line = lines[cursor];
@@ -886,37 +1272,51 @@ impl ClusterCoordinator {
             if action_line.is_empty() || crate::simd::is_all_ascii_whitespace(action_line) {
                 continue;
             }
-            let action_val: Value = crate::simd::parse_json_value(action_line)?;
-            let action_obj = action_val.as_object().ok_or_else(|| {
-                EngineError::QueryParsing("bulk action line must be a JSON object".to_string())
+            scratch.clear();
+            scratch.extend_from_slice(action_line);
+            let borrowed = simd_json::to_borrowed_value(&mut scratch).map_err(|e| {
+                EngineError::QueryParsing(format!("failed to parse bulk action JSON: {e}"))
             })?;
+            let simd_json::BorrowedValue::Object(action_obj) = &borrowed else {
+                return Err(EngineError::QueryParsing(
+                    "bulk action line must be a JSON object".to_string(),
+                ));
+            };
             if action_obj.len() != 1 {
                 return Err(EngineError::QueryParsing(
                     "bulk action line must have exactly one action key".to_string(),
                 ));
             }
-            let (action_name, meta_val) = action_obj.iter().next().unwrap();
-            let meta_obj = meta_val.as_object().ok_or_else(|| {
-                EngineError::QueryParsing("bulk action metadata must be a JSON object".to_string())
-            })?;
-            let index = meta_obj
+            let (action_name_cow, meta_val) = action_obj.iter().next().unwrap();
+            let action_name = action_name_cow.as_ref();
+            let simd_json::BorrowedValue::Object(meta_obj) = meta_val else {
+                return Err(EngineError::QueryParsing(
+                    "bulk action metadata must be a JSON object".to_string(),
+                ));
+            };
+
+            let index_str = meta_obj
                 .get("_index")
                 .and_then(|v| v.as_str())
                 .or(default_index)
                 .ok_or_else(|| {
                     EngineError::IllegalArgument("bulk item missing [_index]".to_string())
-                })?
-                .to_string();
-            let id = meta_obj
-                .get("_id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let routing_key = meta_obj
+                })?;
+
+            let explicit_id = meta_obj.get("_id").and_then(|v| v.as_str());
+            let generated_id: Option<String> = if explicit_id.is_none() {
+                Some(uuid::Uuid::new_v4().to_string())
+            } else {
+                None
+            };
+            let id_str: &str = explicit_id
+                .or(generated_id.as_deref())
+                .unwrap_or_default();
+            let routing_key: &str = meta_obj
                 .get("routing")
                 .or_else(|| meta_obj.get("_routing"))
                 .and_then(|v| v.as_str())
-                .unwrap_or(id.as_str());
+                .unwrap_or(id_str);
 
             let source_line: Option<&[u8]> = if action_name == "delete" {
                 None
@@ -934,52 +1334,53 @@ impl ClusterCoordinator {
             let pos = op_count;
             op_count += 1;
 
-            match self.get_index_meta(&index) {
-                Ok(idx_meta) => {
-                    let shard_id = route_shard(routing_key, idx_meta.number_of_shards);
-                    let entry = buckets
-                        .entry((idx_meta.name, shard_id))
-                        .or_insert_with(|| (Vec::new(), Vec::with_capacity(4096)));
-                    entry.0.push(pos);
+            if let Some(route) = routing_table.by_name.get(index_str) {
+                let shard_id = route_shard(routing_key, route.meta.number_of_shards);
+                let key = (route.meta.name.clone(), shard_id);
+                let entry = buckets
+                    .entry(key)
+                    .or_insert_with(|| (Vec::new(), Vec::with_capacity(8192)));
+                entry.0.push(pos);
 
-                    // Rewrite action metadata with guaranteed `_id` so primary & replicas agree on auto-generated IDs!
-                    let mut rewritten_meta = meta_obj.clone();
-                    rewritten_meta.insert("_id".to_string(), Value::String(id));
-                    let mut action_wrapper = Map::new();
-                    action_wrapper.insert(action_name.clone(), Value::Object(rewritten_meta));
-                    let action_bytes = serde_json::to_vec(&Value::Object(action_wrapper))
-                        .map_err(|e| EngineError::Internal(e.to_string()))?;
-                    entry.1.extend_from_slice(&action_bytes);
+                if explicit_id.is_some() {
+                    // Fast path: `_id` is already present -> copy raw action bytes verbatim!
+                    entry.1.extend_from_slice(action_line);
                     entry.1.push(b'\n');
-                    if let Some(src) = source_line {
-                        entry.1.extend_from_slice(src);
-                        entry.1.push(b'\n');
-                    }
+                } else {
+                    // Inject generated `_id` so primary and replicas agree on auto-IDs.
+                    entry.1.extend_from_slice(b"{\"");
+                    entry.1.extend_from_slice(action_name.as_bytes());
+                    entry.1.extend_from_slice(b"\":{\"_id\":");
+                    crate::dsl::write_json_str(&mut entry.1, id_str);
+                    entry.1.extend_from_slice(b"}}\n");
                 }
-                Err(err) => {
-                    has_errors = true;
-                    let er = err.to_error_response();
-                    let mut m = Map::new();
-                    let item = BulkItemResult {
-                        _index: index,
-                        _type: "_doc".to_string(),
-                        _id: id,
-                        _version: None,
-                        result: None,
-                        _seq_no: None,
-                        _primary_term: None,
-                        status: er.status,
-                        error: Some(ErrorBody {
-                            error_type: er.error.error_type,
-                            reason: er.error.reason,
-                        }),
-                    };
-                    m.insert(
-                        action_name.clone(),
-                        serde_json::to_value(item).unwrap_or(Value::Null),
-                    );
-                    early_errors.push((pos, m));
+                if let Some(src) = source_line {
+                    entry.1.extend_from_slice(src);
+                    entry.1.push(b'\n');
                 }
+            } else {
+                has_errors = true;
+                let er = EngineError::IndexNotFound(index_str.to_string()).to_error_response();
+                let mut m = Map::new();
+                let item = BulkItemResult {
+                    _index: index_str.to_string(),
+                    _type: "_doc".to_string(),
+                    _id: id_str.to_string(),
+                    _version: None,
+                    result: None,
+                    _seq_no: None,
+                    _primary_term: None,
+                    status: er.status,
+                    error: Some(ErrorBody {
+                        error_type: er.error.error_type,
+                        reason: er.error.reason,
+                    }),
+                };
+                m.insert(
+                    action_name.to_string(),
+                    serde_json::to_value(item).unwrap_or(Value::Null),
+                );
+                early_errors.push((pos, m));
             }
         }
 
@@ -1045,19 +1446,19 @@ impl ClusterCoordinator {
         commit_at_end: bool,
         durability_override: Option<DurabilityLevel>,
     ) -> EngineResult<BulkResponse> {
-        let meta = self.get_index_meta(index)?;
-        let durability = durability_override.unwrap_or(meta.default_durability);
-        let assignments = self.shard_assignments(&meta);
-        let assignment = assignments
-            .into_iter()
-            .find(|a| a.shard_id == shard_id)
+        let route = self.get_route(index)?;
+        let durability = durability_override.unwrap_or(route.meta.default_durability);
+        let assignment = route
+            .assignments
+            .get(shard_id as usize)
             .ok_or_else(|| EngineError::Internal(format!("no owner for shard {index}[{shard_id}]")))?;
 
-        if assignment.primary == self.self_addr() {
-            let resp = self.execute_local_shard_bulk(&meta, shard_id, ndjson, commit_at_end)?;
+        if route.is_local_primary[shard_id as usize] {
+            let resp =
+                self.execute_local_shard_bulk(&route.meta, shard_id, ndjson, commit_at_end)?;
             let _ = self.replicator.replicate_bulk(
                 &assignment.replicas,
-                &meta.name,
+                &route.meta.name,
                 shard_id,
                 ndjson,
                 op_count,
@@ -1070,7 +1471,7 @@ impl ClusterCoordinator {
         // Forward to primary shard owner (which executes + replicates)
         let path = format!(
             "/_internal/shard/{}/{}/_bulk?refresh={}&durability={}&replicate=true&pretty=false",
-            url_encode_segment(&meta.name),
+            url_encode_segment(&route.meta.name),
             shard_id,
             if commit_at_end { "true" } else { "false" },
             durability.as_str()
@@ -1089,7 +1490,7 @@ impl ClusterCoordinator {
         if !(200..300).contains(&peer_resp.status) {
             return Err(peer_error_from_response(peer_resp.status, &peer_resp.body));
         }
-        serde_json::from_slice(&peer_resp.body)
+        crate::simd::parse_json(&peer_resp.body)
             .map_err(|e| EngineError::Internal(format!("invalid shard bulk response: {e}")))
     }
 
@@ -1112,11 +1513,25 @@ impl ClusterCoordinator {
         &self,
         pattern: &str,
         raw_body: Option<&Value>,
+        raw_body_bytes: Option<&[u8]>,
         parsed_req: &ParsedSearchRequest,
     ) -> EngineResult<SearchResponse> {
         let start = Instant::now();
-        let matched = self.resolve_active_indices(pattern)?;
-        if matched.is_empty() {
+        let routing_table = self.routing_snapshot();
+
+        // Fast O(1) exact-index lookup on cached RoutingTable (zero metadata clones, zero sorts!)
+        let matched_routes: Vec<Arc<CachedIndexRoute>> =
+            if let Some(exact) = routing_table.by_name.get(pattern) {
+                vec![Arc::clone(exact)]
+            } else {
+                let metas = self.resolve_active_indices(pattern)?;
+                metas
+                    .into_iter()
+                    .filter_map(|m| routing_table.by_name.get(&m.name).cloned())
+                    .collect()
+            };
+
+        if matched_routes.is_empty() {
             return Ok(SearchResponse {
                 took: 0,
                 timed_out: false,
@@ -1144,7 +1559,7 @@ impl ClusterCoordinator {
         } else {
             parsed_req.from.saturating_add(parsed_req.size).min(10_000)
         };
-        let shard_req = ParsedSearchRequest {
+        let shard_req = Arc::new(ParsedSearchRequest {
             query: parsed_req.query.clone(),
             has_explicit_query: parsed_req.has_explicit_query,
             knn: parsed_req.knn.clone(),
@@ -1158,45 +1573,65 @@ impl ClusterCoordinator {
             include_version: parsed_req.include_version,
             include_seq_no: parsed_req.include_seq_no,
             docvalue_fields: parsed_req.docvalue_fields.clone(),
+        });
+
+        // Zero-copy remote body when `from == 0` and raw client bytes were provided!
+        let remote_body_bytes: Arc<Vec<u8>> = if parsed_req.from == 0 {
+            if let Some(raw) = raw_body_bytes {
+                if !raw.is_empty() && !crate::simd::is_all_ascii_whitespace(raw) {
+                    Arc::new(raw.to_vec())
+                } else {
+                    Arc::new(b"{}".to_vec())
+                }
+            } else {
+                let mut v = raw_body.cloned().unwrap_or_else(|| json!({}));
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("from".to_string(), json!(0));
+                    obj.insert("size".to_string(), json!(shard_size));
+                }
+                Arc::new(serde_json::to_vec(&v).map_err(|e| EngineError::Internal(e.to_string()))?)
+            }
+        } else {
+            let mut remote_body_val = raw_body.cloned().unwrap_or_else(|| json!({}));
+            if let Some(obj) = remote_body_val.as_object_mut() {
+                obj.insert("from".to_string(), json!(0));
+                obj.insert("size".to_string(), json!(shard_size));
+            }
+            Arc::new(
+                serde_json::to_vec(&remote_body_val)
+                    .map_err(|e| EngineError::Internal(e.to_string()))?,
+            )
         };
 
-        // Build remote JSON body with `from = 0, size = shard_size`
-        let mut remote_body_val = raw_body.cloned().unwrap_or_else(|| json!({}));
-        if let Some(obj) = remote_body_val.as_object_mut() {
-            obj.insert("from".to_string(), json!(0));
-            obj.insert("size".to_string(), json!(shard_size));
-        }
-        let remote_body_bytes = Arc::new(
-            serde_json::to_vec(&remote_body_val)
-                .map_err(|e| EngineError::Internal(e.to_string()))?,
-        );
-
-        // Partition into local shards (executed inline on caller thread) vs remote shards
-        // (dispatched concurrently to pre-spawned ScatterPool — ZERO `pthread_create` per query!).
-        let mut local_tasks: Vec<(String, u32)> = Vec::new();
-        let mut remote_rxs: Vec<flume::Receiver<EngineResult<SearchResponse>>> = Vec::new();
+        // Partition into local shards vs remote shards; execute ALL remote shards AND extra
+        // local shards concurrently on ScatterPool while running 1 local shard inline!
+        let mut local_tasks: Vec<(String, u32)> = Vec::with_capacity(4);
+        let mut rxs: Vec<flume::Receiver<EngineResult<SearchResponse>>> = Vec::with_capacity(4);
         let mut total_shards = 0u32;
 
-        for meta in &matched {
-            let assignments = self.shard_assignments(meta);
-            for a in assignments {
+        for route in &matched_routes {
+            for a in &route.assignments {
                 total_shards += 1;
-                let has_local = (a.primary == self.self_addr()
-                    || a.replicas.iter().any(|r| r == self.self_addr()))
-                    && self.engine.get_shard(&meta.name, a.shard_id).is_some();
+                let sid = a.shard_id;
+                let has_local = route
+                    .is_local_owner
+                    .get(sid as usize)
+                    .copied()
+                    .unwrap_or(false)
+                    && self.engine.get_shard(&route.meta.name, sid).is_some();
 
                 if has_local {
-                    local_tasks.push((meta.name.clone(), a.shard_id));
+                    local_tasks.push((route.meta.name.clone(), sid));
                     continue;
                 }
 
                 let mut remotes = Vec::with_capacity(1 + a.replicas.len());
                 if a.primary != self.self_addr() {
-                    remotes.push(a.primary);
+                    remotes.push(a.primary.clone());
                 }
-                for r in a.replicas {
+                for r in &a.replicas {
                     if r != self.self_addr() {
-                        remotes.push(r);
+                        remotes.push(r.clone());
                     }
                 }
                 if remotes.len() > 1 {
@@ -1207,20 +1642,19 @@ impl ClusterCoordinator {
 
                 let transport = Arc::clone(&self.transport);
                 let body_arc = Arc::clone(&remote_body_bytes);
-                let idx_name = meta.name.clone();
-                let shard_id = a.shard_id;
+                let idx_name = route.meta.name.clone();
 
                 let rx = ScatterPool::global().spawn(move || {
                     let path = format!(
                         "/_internal/shard/{}/{}/_search?pretty=false",
                         url_encode_segment(&idx_name),
-                        shard_id
+                        sid
                     );
                     let mut last_err = String::new();
                     for peer in &remotes {
                         match transport.send(peer, "POST", &path, "application/json", &body_arc) {
                             Ok(resp) if resp.status == 200 => {
-                                return serde_json::from_slice::<SearchResponse>(&resp.body)
+                                return crate::simd::parse_json::<SearchResponse>(&resp.body)
                                     .map_err(|e| EngineError::Internal(e.to_string()));
                             }
                             Ok(resp) => {
@@ -1235,19 +1669,35 @@ impl ClusterCoordinator {
                         }
                     }
                     Err(EngineError::Internal(format!(
-                        "shard {idx_name}[{shard_id}] search failed: {last_err}"
+                        "shard {idx_name}[{sid}] search failed: {last_err}"
                     )))
                 });
-                remote_rxs.push(rx);
+                rxs.push(rx);
             }
         }
 
-        // Run local shard(s) right now on the caller thread while remote shard RPCs are in flight!
+        // Dispatch extra local shards to ScatterPool so all local shards (e.g. 2 shards in 3s/1r HA)
+        // execute in parallel alongside remote shards and the inline local shard!
+        let inline_local = local_tasks.pop();
+        for (idx_name, sid) in local_tasks {
+            let engine_c = Arc::clone(&self.engine);
+            let req_c = Arc::clone(&shard_req);
+            rxs.push(ScatterPool::global().spawn(move || {
+                let Some(managed) = engine_c.get_shard(&idx_name, sid) else {
+                    return empty_search_response(&req_c);
+                };
+                match managed.runtime_if_ready()? {
+                    Some(rt) => execute_search(&rt, &req_c),
+                    None => empty_search_response(&req_c),
+                }
+            }));
+        }
+
         let mut ok_resps = Vec::with_capacity(total_shards as usize);
         let mut failed_shards = 0u32;
 
-        for (idx_name, shard_id) in local_tasks {
-            match self.execute_local_shard_search(&idx_name, shard_id, &shard_req) {
+        if let Some((idx_name, sid)) = inline_local {
+            match self.execute_local_shard_search(&idx_name, sid, &shard_req) {
                 Ok(r) => ok_resps.push(r),
                 Err(e @ EngineError::QueryParsing(_))
                 | Err(e @ EngineError::IllegalArgument(_)) => return Err(e),
@@ -1258,8 +1708,7 @@ impl ClusterCoordinator {
             }
         }
 
-        // Collect remote shard results from ScatterPool
-        for rx in remote_rxs {
+        for rx in rxs {
             let res = rx.recv().unwrap_or_else(|_| {
                 Err(EngineError::Internal(
                     "scatter search worker dropped".to_string(),
@@ -1270,7 +1719,7 @@ impl ClusterCoordinator {
                 Err(e @ EngineError::QueryParsing(_))
                 | Err(e @ EngineError::IllegalArgument(_)) => return Err(e),
                 Err(err) => {
-                    warn!(%err, "remote shard search failed during scatter-gather");
+                    warn!(%err, "shard search failed during scatter-gather");
                     failed_shards += 1;
                 }
             }
@@ -1618,11 +2067,15 @@ impl ClusterCoordinator {
             url_encode_segment(self.self_addr())
         );
 
+        let mut membership_changed = false;
         for addr in peer_addrs {
             match self.transport.ping(&addr, &ping_path) {
                 Ok(resp) if resp.status == 200 => {
                     if let Ok(payload) = serde_json::from_slice::<PingPayload>(&resp.body) {
                         if let Ok(mut pg) = self.peers.write() {
+                            if !pg.get(&addr).is_some_and(|n| n.alive) {
+                                membership_changed = true;
+                            }
                             pg.insert(
                                 addr.clone(),
                                 NodeInfo {
@@ -1650,11 +2103,15 @@ impl ClusterCoordinator {
                             if info.alive && now_ms.saturating_sub(info.last_seen_ms) > timeout_ms {
                                 warn!(peer = %addr, "peer heartbeat timed out; marking dead");
                                 info.alive = false;
+                                membership_changed = true;
                             }
                         }
                     }
                 }
             }
+        }
+        if membership_changed {
+            self.rebuild_routing_table();
         }
     }
 

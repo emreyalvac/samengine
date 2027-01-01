@@ -227,10 +227,12 @@ Measured on Apple M4 (10 cores, 16 GB RAM), `--release`, `RUST_LOG=error`, `?pre
 
 | Workload (`600,000` docs, uncached) | 1 Pod (`1s/0r`) | 3 Pods (`3s/0r`) | 3 Pods HA (`3s/1r`) |
 |---|---:|---:|---:|
-| **Point lookup** (`GET _doc`) | 137,037 req/s (`0.11 ms`) | 84,447 req/s (`0.21 ms`) | **129,748 req/s (`0.13 ms`)** |
-| **Full-text + filter + sort** | 14,643 req/s (`p50: 1.21 ms`) | 11,304 req/s (`p99: 4.91 ms`) | **14,785 req/s (`p50: 1.01 ms`)** |
-| **Heavy aggregations** | 2,796 req/s (`p50: 6.31 ms`) | 3,502 req/s (`p50: 4.66 ms`) | **4,354 req/s (`p50: 3.27 ms`)** |
-| **RSS per pod** | 560 MB | **409–429 MB / pod** | 675–723 MB / pod |
+| **Bulk ingest** (`600k` NDJSON) | 519,218 docs/s (`1.16 s`) | **698,943 docs/s (`0.86 s`)** | 276,572 docs/s (`2.17 s`, async) |
+| **Point lookup** (`GET _doc`) | 138,514 req/s (`p99: 0.33 ms`) | 96,775 req/s (`p99: 0.42 ms`) | **128,289 req/s (`p99: 0.38 ms`)** |
+| **Full-text + filter + sort** | 14,826 req/s (`p50: 1.20 ms`) | 13,825 req/s (`p50: 1.21 ms`) | **15,754 req/s (`p50: 1.02 ms`, `p99: 3.47 ms`)** |
+| **Heavy aggregations** | 2,810 req/s (`p50: 6.32 ms`) | 4,284 req/s (`p50: 4.01 ms`, `p99: 9.67 ms`) | **4,685 req/s (`p50: 3.00 ms`)** |
+| **Live single-doc writes** (`6 conns`) | 19,027/s (`p50: 0.27 ms`) | **18,484/s (`p50: 0.28 ms`)** | `none`: **17,130/s (`0.30 ms`)** / `all`: 16,778/s |
+| **RSS per pod** | 564 MB | **469–491 MB / pod** | 699–760 MB / pod |
 
 *Single-doc replication on 2 pods (`2s/1r`, loopback): `?durability=none` **11,457 writes/s** (`p50: 0.074 ms`) vs `?durability=all` **7,222 writes/s** (`p50: 0.140 ms`).*
 

@@ -166,28 +166,26 @@ fn upsert_doc_inner(
 ) -> EngineResult<ApiResponse> {
     let params = WriteQueryParams::from_req(req);
     let refresh = params.should_refresh()?;
-    let source = parse_required_json_value(req.body)?;
 
     if let Some(cluster) = req.cluster {
         let durability = params.durability_override()?;
-        let raw_source =
-            serde_json::to_string(&source).map_err(|e| EngineError::Internal(e.to_string()))?;
         let is_create = force_create || params.op_type.as_deref() == Some("create");
-        let (status_u16, resp) = cluster.upsert_or_create_doc(
+        let (status_u16, bytes) = cluster.upsert_or_create_doc_bytes(
             index,
             &id,
             params.routing.as_deref(),
-            &source,
-            &raw_source,
+            req.body,
             is_create,
             refresh,
             params.concurrency_check(),
             durability,
+            req.pretty,
         )?;
         let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
-        return Ok(req.json_status(status, &resp));
+        return Ok(ApiResponse::raw_json(status, bytes));
     }
 
+    let source = parse_required_json_value(req.body)?;
     let runtime = req.engine.get_or_init_runtime(index, &source)?;
     let concrete_name = runtime.name.clone();
 
@@ -450,44 +448,15 @@ pub fn get_doc(req: &ApiRequest<'_>) -> EngineResult<ApiResponse> {
 
     if let Some(cluster) = req.cluster {
         let has_source_filter = !matches!(source_filter, crate::dsl::SourceFilter::All);
+        // Zero-copy compact passthrough: local raw splice or verbatim remote peer bytes!
+        if !req.pretty && !has_source_filter {
+            let (status_u16, bytes) =
+                cluster.get_doc_passthrough_compact(index, id, params.routing.as_deref())?;
+            let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
+            return Ok(ApiResponse::raw_json(status, bytes));
+        }
         let (concrete_name, hit) =
             cluster.get_doc_raw_with_meta(index, id, params.routing.as_deref())?;
-        // Zero-Value raw `_source` splice fast path for compact responses (`?pretty=false`)
-        if !req.pretty && !has_source_filter {
-            let mut ibuf = itoa::Buffer::new();
-            return match hit {
-                Some((raw_opt, meta)) => {
-                    let extra = raw_opt.as_ref().map_or(0, |s| s.len() + 12);
-                    let mut out = Vec::with_capacity(140 + concrete_name.len() + id.len() + extra);
-                    out.extend_from_slice(b"{\"_index\":");
-                    crate::dsl::write_json_str(&mut out, &concrete_name);
-                    out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
-                    crate::dsl::write_json_str(&mut out, id);
-                    out.extend_from_slice(b",\"_version\":");
-                    out.extend_from_slice(ibuf.format(meta.version).as_bytes());
-                    out.extend_from_slice(b",\"_seq_no\":");
-                    out.extend_from_slice(ibuf.format(meta.seq_no).as_bytes());
-                    out.extend_from_slice(b",\"_primary_term\":");
-                    out.extend_from_slice(ibuf.format(meta.primary_term).as_bytes());
-                    out.extend_from_slice(b",\"found\":true");
-                    if let Some(raw) = raw_opt {
-                        out.extend_from_slice(b",\"_source\":");
-                        out.extend_from_slice(raw.trim().as_bytes());
-                    }
-                    out.push(b'}');
-                    Ok(ApiResponse::raw_json(StatusCode::OK, out))
-                }
-                None => {
-                    let mut out = Vec::with_capacity(96 + concrete_name.len() + id.len());
-                    out.extend_from_slice(b"{\"_index\":");
-                    crate::dsl::write_json_str(&mut out, &concrete_name);
-                    out.extend_from_slice(b",\"_type\":\"_doc\",\"_id\":");
-                    crate::dsl::write_json_str(&mut out, id);
-                    out.extend_from_slice(b",\"found\":false}");
-                    Ok(ApiResponse::raw_json(StatusCode::NOT_FOUND, out))
-                }
-            };
-        }
         return match hit {
             Some((raw_opt, meta)) => {
                 let parsed_opt = match raw_opt {
@@ -1005,7 +974,8 @@ pub fn execute_cached_search_response(
             Some(simd::parse_json_value(req.body)?)
         };
         let parsed_req = parse_search_request(body_val.as_ref())?;
-        let resp = cluster.search(pattern, body_val.as_ref(), &parsed_req)?;
+        let raw_bytes_opt = if body_is_empty { None } else { Some(req.body) };
+        let resp = cluster.search(pattern, body_val.as_ref(), raw_bytes_opt, &parsed_req)?;
         let bytes = serialize_search_response(&resp, req.pretty, total_as_int)?;
         return Ok(ApiResponse::raw_json(StatusCode::OK, bytes));
     }

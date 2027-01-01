@@ -320,6 +320,39 @@ impl ApiRouter {
                             return false;
                         }
                     }
+                    RouteId::IndexDocById | RouteId::IndexCreateById
+                        if *method == Method::PUT || *method == Method::POST =>
+                    {
+                        let idx = m.params.get("index").unwrap_or_default();
+                        let id = m.params.get("id").unwrap_or_default();
+                        let mut routing: Option<String> = None;
+                        let mut durability: Option<String> = None;
+                        let mut refresh: Option<String> = None;
+                        if let Some(q) = query {
+                            for kv in q.split('&') {
+                                if let Some(v) = kv.strip_prefix("routing=") {
+                                    routing = Some(percent_decode(v));
+                                } else if let Some(v) = kv.strip_prefix("durability=") {
+                                    durability = Some(percent_decode(v));
+                                } else if let Some(v) = kv.strip_prefix("replication=") {
+                                    if durability.is_none() {
+                                        durability = Some(percent_decode(v));
+                                    }
+                                } else if let Some(v) = kv.strip_prefix("refresh=") {
+                                    refresh = Some(percent_decode(v));
+                                }
+                            }
+                        }
+                        if cluster.is_doc_local_nonblocking_write(
+                            idx,
+                            id,
+                            routing.as_deref(),
+                            durability.as_deref(),
+                            refresh.as_deref(),
+                        ) {
+                            return false;
+                        }
+                    }
                     _ => {}
                 }
             }

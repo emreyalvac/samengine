@@ -56,13 +56,18 @@ pub fn internal_shard_upsert_doc(req: &ApiRequest<'_>) -> EngineResult<ApiRespon
     let id = req.param("id").unwrap_or_default();
     let refresh = req.query_param("refresh").as_deref() == Some("true");
 
-    let meta = cluster.get_index_meta(index)?;
+    let route = cluster.get_route(index)?;
     let source: Value = simd::parse_json_value(req.body)?;
-    req.engine
-        .create_or_ensure_shard(&meta.name, shard_id, meta.create_request.clone())?;
+    if req.engine.get_shard(&route.meta.name, shard_id).is_none() {
+        req.engine.create_or_ensure_shard(
+            &route.meta.name,
+            shard_id,
+            route.meta.create_request.clone(),
+        )?;
+    }
     let rt = req
         .engine
-        .get_or_init_shard_runtime(&meta.name, shard_id, &source)?;
+        .get_or_init_shard_runtime(&route.meta.name, shard_id, &source)?;
     let (existed, doc_meta) =
         rt.upsert_doc_checked(id, &source, refresh, ConcurrencyCheck::default())?;
 
@@ -71,18 +76,24 @@ pub fn internal_shard_upsert_doc(req: &ApiRequest<'_>) -> EngineResult<ApiRespon
     } else {
         StatusCode::CREATED
     };
-    Ok(ApiResponse::json(
-        status,
-        &json!({
-            "_index": meta.name,
-            "_id": id,
-            "_version": doc_meta.version,
-            "_seq_no": doc_meta.seq_no,
-            "_primary_term": doc_meta.primary_term,
-            "result": if existed { "updated" } else { "created" }
-        }),
-        false,
-    ))
+    let mut ib = itoa::Buffer::new();
+    let mut out = Vec::with_capacity(128 + route.meta.name.len() + id.len());
+    out.extend_from_slice(b"{\"_index\":");
+    crate::dsl::write_json_str(&mut out, &route.meta.name);
+    out.extend_from_slice(b",\"_id\":");
+    crate::dsl::write_json_str(&mut out, id);
+    out.extend_from_slice(b",\"_version\":");
+    out.extend_from_slice(ib.format(doc_meta.version).as_bytes());
+    out.extend_from_slice(b",\"_seq_no\":");
+    out.extend_from_slice(ib.format(doc_meta.seq_no).as_bytes());
+    out.extend_from_slice(b",\"_primary_term\":");
+    out.extend_from_slice(ib.format(doc_meta.primary_term).as_bytes());
+    out.extend_from_slice(if existed {
+        b",\"result\":\"updated\"}"
+    } else {
+        b",\"result\":\"created\"}"
+    });
+    Ok(ApiResponse::raw_json(status, out))
 }
 
 /// `DELETE /_internal/shard/{index}/{shard}/_doc/{id}` — local shard delete (replica sync).

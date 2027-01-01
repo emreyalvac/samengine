@@ -1,10 +1,11 @@
-//! Zero-dependency pooled HTTP/1.1 Keep-Alive RPC transport for inter-pod communication.
+//! Zero-dependency lock-free pooled HTTP/1.1 Keep-Alive RPC transport for inter-pod communication.
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Mutex;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
+
+use fxhash::FxHashMap;
 
 const MAX_IDLE_PER_PEER: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -17,19 +18,88 @@ pub struct PeerResponse {
     pub body: Vec<u8>,
 }
 
-/// Pooled HTTP/1.1 keep-alive client used for shard forwarding, replication, scatter-gather
-/// search, heartbeat gossip, and shard rebalance streaming.
+struct PeerSlot {
+    tx: flume::Sender<TcpStream>,
+    rx: flume::Receiver<TcpStream>,
+    cached_addr: RwLock<Option<SocketAddr>>,
+}
+
+impl PeerSlot {
+    fn new() -> Self {
+        let (tx, rx) = flume::bounded(MAX_IDLE_PER_PEER);
+        Self {
+            tx,
+            rx,
+            cached_addr: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    fn checkout(&self) -> Option<TcpStream> {
+        self.rx.try_recv().ok()
+    }
+
+    #[inline]
+    fn checkin(&self, stream: TcpStream) {
+        let _ = self.tx.try_send(stream);
+    }
+
+    fn resolve(&self, peer_addr: &str) -> Result<SocketAddr, String> {
+        if let Ok(g) = self.cached_addr.read() {
+            if let Some(sa) = *g {
+                return Ok(sa);
+            }
+        }
+        // Fast path: literal `ip:port` without calling OS getaddrinfo
+        let sa = if let Ok(parsed) = peer_addr.parse::<SocketAddr>() {
+            parsed
+        } else {
+            peer_addr
+                .to_socket_addrs()
+                .map_err(|e| format!("resolve peer [{peer_addr}] failed: {e}"))?
+                .next()
+                .ok_or_else(|| format!("peer [{peer_addr}] resolved to no addresses"))?
+        };
+        if let Ok(mut g) = self.cached_addr.write() {
+            *g = Some(sa);
+        }
+        Ok(sa)
+    }
+
+    fn invalidate_addr(&self) {
+        if let Ok(mut g) = self.cached_addr.write() {
+            *g = None;
+        }
+    }
+}
+
+/// Lock-free per-peer HTTP/1.1 keep-alive client used for shard forwarding, replication,
+/// scatter-gather search, heartbeat gossip, and shard rebalance streaming.
 pub struct PeerTransport {
-    pool: Mutex<HashMap<String, Vec<TcpStream>>>,
+    peers: RwLock<FxHashMap<String, Arc<PeerSlot>>>,
     cluster_secret: Option<String>,
 }
 
 impl PeerTransport {
     pub fn new(cluster_secret: Option<String>) -> Self {
         Self {
-            pool: Mutex::new(HashMap::new()),
+            peers: RwLock::new(FxHashMap::default()),
             cluster_secret,
         }
+    }
+
+    #[inline]
+    fn slot(&self, peer_addr: &str) -> Arc<PeerSlot> {
+        if let Ok(g) = self.peers.read() {
+            if let Some(slot) = g.get(peer_addr) {
+                return Arc::clone(slot);
+            }
+        }
+        let mut g = self.peers.write().expect("peer pool lock poisoned");
+        Arc::clone(
+            g.entry(peer_addr.to_string())
+                .or_insert_with(|| Arc::new(PeerSlot::new())),
+        )
     }
 
     pub fn get(&self, peer_addr: &str, path: &str) -> Result<PeerResponse, String> {
@@ -37,7 +107,14 @@ impl PeerTransport {
     }
 
     pub fn ping(&self, peer_addr: &str, path: &str) -> Result<PeerResponse, String> {
-        self.request(peer_addr, "GET", path, "application/json", &[], PING_IO_TIMEOUT)
+        self.request(
+            peer_addr,
+            "GET",
+            path,
+            "application/json",
+            &[],
+            PING_IO_TIMEOUT,
+        )
     }
 
     pub fn send(
@@ -51,43 +128,20 @@ impl PeerTransport {
         self.request(peer_addr, method, path, content_type, body, IO_TIMEOUT)
     }
 
-    fn checkout(&self, peer_addr: &str) -> Option<TcpStream> {
-        let mut guard = self.pool.lock().ok()?;
-        guard.get_mut(peer_addr)?.pop()
-    }
-
-    fn checkin(&self, peer_addr: &str, stream: TcpStream) {
-        if let Ok(mut guard) = self.pool.lock() {
-            let list = guard.entry(peer_addr.to_string()).or_default();
-            if list.len() < MAX_IDLE_PER_PEER {
-                list.push(stream);
+    fn connect(slot: &PeerSlot, peer_addr: &str, timeout: Duration) -> Result<TcpStream, String> {
+        let sa = slot.resolve(peer_addr)?;
+        match TcpStream::connect_timeout(&sa, timeout.min(CONNECT_TIMEOUT)) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                Ok(stream)
+            }
+            Err(e) => {
+                slot.invalidate_addr();
+                Err(format!("connect peer [{peer_addr}] failed: {e}"))
             }
         }
-    }
-
-    fn connect(peer_addr: &str, timeout: Duration) -> Result<TcpStream, String> {
-        let addrs: Vec<_> = peer_addr
-            .to_socket_addrs()
-            .map_err(|e| format!("resolve peer [{peer_addr}] failed: {e}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("peer [{peer_addr}] resolved to no addresses"));
-        }
-        let mut last_err = String::new();
-        for sa in addrs {
-            match TcpStream::connect_timeout(&sa, timeout.min(CONNECT_TIMEOUT)) {
-                Ok(stream) => {
-                    let _ = stream.set_nodelay(true);
-                    let _ = stream.set_read_timeout(Some(timeout));
-                    let _ = stream.set_write_timeout(Some(timeout));
-                    return Ok(stream);
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                }
-            }
-        }
-        Err(format!("connect peer [{peer_addr}] failed: {last_err}"))
     }
 
     fn request(
@@ -99,30 +153,29 @@ impl PeerTransport {
         body: &[u8],
         io_timeout: Duration,
     ) -> Result<PeerResponse, String> {
+        let slot = self.slot(peer_addr);
         let wire = self.build_request(peer_addr, method, path, content_type, body);
 
-        // Try a pooled keep-alive socket first; if stale EOF/reset, retry once on a fresh socket.
-        if let Some(mut stream) = self.checkout(peer_addr) {
-            let _ = stream.set_read_timeout(Some(io_timeout));
-            let _ = stream.set_write_timeout(Some(io_timeout));
+        // Lock-free checkout of a pooled keep-alive socket; retry once on stale EOF/reset.
+        if let Some(mut stream) = slot.checkout() {
             if stream.write_all(&wire).is_ok() {
                 if let Ok((resp, keep_alive)) = read_http1_response(&mut stream, method == "HEAD") {
                     if keep_alive {
-                        self.checkin(peer_addr, stream);
+                        slot.checkin(stream);
                     }
                     return Ok(resp);
                 }
             }
         }
 
-        let mut stream = Self::connect(peer_addr, io_timeout)?;
+        let mut stream = Self::connect(&slot, peer_addr, io_timeout)?;
         stream
             .write_all(&wire)
             .map_err(|e| format!("write to peer [{peer_addr}] failed: {e}"))?;
         let (resp, keep_alive) = read_http1_response(&mut stream, method == "HEAD")
             .map_err(|e| format!("read from peer [{peer_addr}] failed: {e}"))?;
         if keep_alive {
-            self.checkin(peer_addr, stream);
+            slot.checkin(stream);
         }
         Ok(resp)
     }
@@ -135,7 +188,7 @@ impl PeerTransport {
         content_type: &str,
         body: &[u8],
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256 + body.len());
+        let mut buf = Vec::with_capacity(200 + path.len() + body.len());
         buf.extend_from_slice(method.as_bytes());
         buf.push(b' ');
         buf.extend_from_slice(path.as_bytes());
@@ -179,7 +232,7 @@ fn read_http1_response(stream: &mut TcpStream, is_head: bool) -> Result<(PeerRes
         buf.extend_from_slice(&tmp[..n]);
     };
 
-    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut parsed = httparse::Response::new(&mut headers);
     let status_res = parsed
         .parse(&buf[..header_end])
@@ -193,25 +246,29 @@ fn read_http1_response(stream: &mut TcpStream, is_head: bool) -> Result<(PeerRes
     let mut keep_alive = parsed.version == Some(1);
 
     for h in parsed.headers.iter() {
-        if h.name.eq_ignore_ascii_case("content-length") {
-            if let Ok(s) = std::str::from_utf8(h.value) {
-                content_length = s.trim().parse::<usize>().ok();
-            }
-        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-            if let Ok(s) = std::str::from_utf8(h.value) {
-                if s.to_ascii_lowercase().contains("chunked") {
-                    is_chunked = true;
+        match h.name.len() {
+            10 if h.name.eq_ignore_ascii_case("connection") => {
+                if let Ok(s) = std::str::from_utf8(h.value) {
+                    if s.eq_ignore_ascii_case("close") {
+                        keep_alive = false;
+                    } else if s.eq_ignore_ascii_case("keep-alive") {
+                        keep_alive = true;
+                    }
                 }
             }
-        } else if h.name.eq_ignore_ascii_case("connection") {
-            if let Ok(s) = std::str::from_utf8(h.value) {
-                let lower = s.to_ascii_lowercase();
-                if lower.contains("close") {
-                    keep_alive = false;
-                } else if lower.contains("keep-alive") {
-                    keep_alive = true;
+            14 if h.name.eq_ignore_ascii_case("content-length") => {
+                if let Ok(s) = std::str::from_utf8(h.value) {
+                    content_length = s.trim().parse::<usize>().ok();
                 }
             }
+            17 if h.name.eq_ignore_ascii_case("transfer-encoding") => {
+                if let Ok(s) = std::str::from_utf8(h.value) {
+                    if s.to_ascii_lowercase().contains("chunked") {
+                        is_chunked = true;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -252,19 +309,22 @@ fn read_http1_response(stream: &mut TcpStream, is_head: bool) -> Result<(PeerRes
         return Ok((PeerResponse { status, body }, keep_alive));
     }
 
-    // Fallback: read until EOF (connection cannot be reused)
     stream.read_to_end(&mut body).map_err(|e| e.to_string())?;
     Ok((PeerResponse { status, body }, false))
 }
 
+#[inline]
 fn find_crlf_crlf(data: &[u8]) -> Option<usize> {
     if data.len() < 4 {
         return None;
     }
-    for i in 0..=data.len() - 4 {
-        if &data[i..i + 4] == b"\r\n\r\n" {
-            return Some(i + 4);
+    let mut i = 0;
+    while let Some(pos) = memchr::memchr(b'\r', &data[i..data.len() - 3]) {
+        let idx = i + pos;
+        if &data[idx..idx + 4] == b"\r\n\r\n" {
+            return Some(idx + 4);
         }
+        i = idx + 1;
     }
     None
 }
@@ -290,7 +350,6 @@ fn read_chunked_body(stream: &mut TcpStream, rem: &mut Vec<u8>) -> Result<Vec<u8
         rem.drain(..line_end);
 
         if chunk_size == 0 {
-            // Drain final CRLF
             while rem.len() < 2 {
                 let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
                 if n == 0 {
@@ -315,14 +374,18 @@ fn read_chunked_body(stream: &mut TcpStream, rem: &mut Vec<u8>) -> Result<Vec<u8
     Ok(out)
 }
 
+#[inline]
 fn find_crlf(data: &[u8]) -> Option<usize> {
     if data.len() < 2 {
         return None;
     }
-    for i in 0..=data.len() - 2 {
-        if data[i] == b'\r' && data[i + 1] == b'\n' {
-            return Some(i + 2);
+    let mut i = 0;
+    while let Some(pos) = memchr::memchr(b'\r', &data[i..data.len() - 1]) {
+        let idx = i + pos;
+        if data[idx + 1] == b'\n' {
+            return Some(idx + 2);
         }
+        i = idx + 1;
     }
     None
 }
